@@ -2,6 +2,15 @@
 
 面向海康工业相机的 Windows 图像采集软件。应用使用 Python 3.12、PyQt6、OpenCV 和 PyInstaller，正式运行时需要安装海康 MVS Runtime。
 
+## 离线挂牌识别（2.6）
+
+1. 管理员在种质平台「API → 离线挂牌库」导出 `field-tags-年月日-时分秒.sqlite3`。把文件放到 `RGB_Capture.exe` 旁边，勿放进 `_internal` 或 `capture-progress`。
+2. 软件默认联网查询。断网时在窗口右上角把「数据源」改为「本地库（离线）」，核对导出时间，选自己的拍摄账号。若有多份库，点击「选择库…」指定文件。
+3. 选择麦穗或籽粒，点击「识别标签二维码」或「手输挂牌号」，再点「开始」。本地模式免密，不查询服务器，支持更换挂牌及重启续拍。
+4. 完成或重置当前行后，切回「联网查询」，输入拍摄时所选账号的个人密钥，点击「重试同步」。只补传记录，不传照片。其他账号的记录继续留在本机。
+
+库中含材料信息和拍摄人名单，持有文件即可读取。仅在授权设备上保管，材料、挂牌或名单变更后请更新文件。详见[采集与补传说明](docs/capture-progress.md)。
+
 ## 拍照进度（2.4）
 
 支持种植年份、地点维度的拍照进度上报、离线补传，以及扫码自动创建
@@ -38,8 +47,8 @@ python -m unittest discover -s tests -v
 应用版本定义在 `core/build_info.py` 的 `APP_VERSION`。发布前应先更新版本号，然后创建与之匹配的标签：
 
 ```powershell
-git tag v2.5
-git push origin v2.5
+git tag v2.6
+git push origin v2.6
 ```
 
 `Build and release` 工作流会在 Windows Runner 上重新运行测试，随后使用 `build.spec` 生成 onedir 包，并发布以下 Release 附件：

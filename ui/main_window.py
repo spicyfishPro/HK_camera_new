@@ -9,6 +9,7 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QMainWindow, QTabWidget, QLabel, QStatusBar
 
 from .capture_widget import CaptureWidget
+from .tag_source_bar import TagSourceBar
 from core.capture_pipeline import CapturePipeline
 from core.camera import CameraError
 from core.paths import ROOT_USER
@@ -45,6 +46,11 @@ class MainWindow(QMainWindow):
         )
         self.tabs.addTab(self.wheat_tab, "麦穗采集")
         self.tabs.addTab(self.grain_tab, "籽粒采集")
+        self.tag_source = TagSourceBar(ROOT_USER)
+        self.tabs.setCornerWidget(self.tag_source)
+        self.tag_source.changed.connect(self._apply_tag_source)
+        for tab in (self.wheat_tab, self.grain_tab):
+            tab.tag_lock_changed.connect(self._refresh_tag_lock)
         self.setCentralWidget(self.tabs)
 
         bar = QStatusBar()
@@ -69,6 +75,19 @@ class MainWindow(QMainWindow):
         self._auto_stream_timer.timeout.connect(self._start_auto_stream)
         for tab in (self.wheat_tab, self.grain_tab):
             tab.device_control_requested.connect(self._cancel_auto_connect)
+
+    def _apply_tag_source(self):
+        source = self.tag_source
+        self.reporter.set_offline(source.offline)
+        for tab in (self.wheat_tab, self.grain_tab):
+            tab.set_tag_source(source.offline, source.database,
+                               source.photographer.currentData(), source.error)
+
+    def _refresh_tag_lock(self):
+        busy = any(tab._qr_request_pending or tab.spike_panel.workflow.active
+                   for tab in (self.wheat_tab, self.grain_tab))
+        self.tag_source.setEnabled(not busy)
+        self.tag_source.setToolTip("请完成或重置当前采集后再切换挂牌库和拍摄人" if busy else "")
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)

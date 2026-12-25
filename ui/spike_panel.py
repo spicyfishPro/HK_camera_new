@@ -241,7 +241,7 @@ class SpikePanel(QGroupBox):
         """使用已确定的品种前缀真正启动现有工作流。"""
         if not prefix or not prefix.strip():
             QMessageBox.warning(self, self.title(),
-                                "请先扫码或输入挂牌号并联网核验")
+                                "请先扫码或输入挂牌号，确认田间行")
             return False
         if self._precheck is not None:
             ok, reason = self._precheck()

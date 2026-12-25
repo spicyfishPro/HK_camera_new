@@ -16,6 +16,8 @@ from pathlib import Path
 from uuid import uuid4
 
 API_ROOT = 'https://wheat.cau.edu.cn/seed-inventory/api/v1/capture-progress/'
+# 保留 key: 前缀，使旧客户端打开同一队列时也不会把离线记录当匿名设备上报。
+OFFLINE_ACTOR_PREFIX = 'key:offline:'
 
 
 def key_ref(key):
@@ -115,6 +117,8 @@ class SyncService:
         self.contexts = self.outbox.get('contexts', [])
         self._need_contexts = True
         self._force_retry = False
+        self.offline = False
+        self._network_generation = 0
         self._transport = transport or self._http
         self._stop = threading.Event()
         self._wake = threading.Event()
@@ -122,6 +126,25 @@ class SyncService:
         if start:
             self.thread = threading.Thread(target=self._run, daemon=True, name='capture-sync')
             self.thread.start()
+
+    def set_offline(self, offline: bool):
+        """暂停网络但继续写本地队列。切换后不复用之前输入的凭证。"""
+        with self.lock:
+            if self.offline == offline:
+                return
+            self.offline = offline
+            self._network_generation += 1
+            self.keys.clear()
+            self.users.clear()
+            self.invalid.clear()
+            self._force_retry = True
+            if not self.failed_local:
+                self.error = ''
+        self._wake.set()
+
+    def _can_sync(self, generation):
+        with self.lock:
+            return not self.offline and generation == self._network_generation and not self._stop.is_set()
 
     def register_key(self, key, user=None):
         if not key:
@@ -131,6 +154,8 @@ class SyncService:
             self.error = '密钥格式无效，请重新输入'
             return ref
         with self.lock:
+            if self.offline:
+                return ref
             if ref not in self.keys or user:
                 self._force_retry = True
             self.keys[ref] = key
@@ -147,6 +172,12 @@ class SyncService:
             return {'actor': ref, 'owner': user.get('id'), 'device_id': self.device_id,
                     'device_model': self.device_model}
 
+    def offline_snapshot(self, owner):
+        if type(owner) is not int or owner <= 0:
+            raise ValueError('离线拍摄须选择有效的拍摄账号')
+        return {'actor': OFFLINE_ACTOR_PREFIX + str(owner), 'owner': owner,
+                'device_id': self.device_id, 'device_model': self.device_model}
+
     def record(self, job):
         context = job.reporting
         if not context or context.get('is_ck'):
@@ -161,6 +192,8 @@ class SyncService:
         if context.get('schema_version') == 2:
             payload.update({key: context[key] for key in ('schema_version', 'planting_entry_id',
                 'planting_plan_id', 'global_material_id', 'membership_id', 'planting_population_id', 'section_id')})
+        if context['actor'].startswith(OFFLINE_ACTOR_PREFIX):
+            payload['offline_photographer_id'] = context['owner']
         item = (payload, context['actor'], context.get('owner'))
         try:
             self.outbox.enqueue(*item)
@@ -172,7 +205,8 @@ class SyncService:
                 self.error = '本地统计队列写入失败；照片已保存，请保留程序并检查磁盘后重试'
 
     def retry(self):
-        self.outbox.retry()
+        if not self.offline:
+            self.outbox.retry()
         with self.lock:
             self.invalid.clear()
             self._force_retry = True
@@ -202,21 +236,30 @@ class SyncService:
         with self.lock:
             failures = dict(self.failed_local)
             keys = dict(self.keys)
+            generation = self._network_generation
         for capture_id, item in failures.items():
             self.outbox.enqueue(*item)
             with self.lock:
                 self.failed_local.pop(capture_id, None)
+        if not self._can_sync(generation):
+            return True
+        identity_unavailable = False
         # 获取本人身份后可允许同账号轮换密钥继续补传。
         for ref, key in keys.items():
             if ref not in self.users and ref not in self.invalid:
+                if not self._can_sync(generation):
+                    return True
                 status, user = self._transport('me', key)
-                if status == 200 and type(user.get('id')) is int:
-                    with self.lock:
+                with self.lock:
+                    if not self._can_sync(generation):
+                        return True
+                    if (status == 200 and isinstance(user, dict)
+                            and type(user.get('id')) is int and user['id'] > 0):
                         self.users[ref] = user
-                    self.outbox.bind_owner(ref, user['id'])
-                elif status in (401, 403):
-                    with self.lock:
+                    elif status in (401, 403):
                         self.invalid.add(ref)
+                    else:
+                        identity_unavailable = True
         with self.lock:
             users, invalid = dict(self.users), set(self.invalid)
         # 保存任务可能晚于身份查询入队，补齐这些记录的已验证账号归属。
@@ -224,15 +267,18 @@ class SyncService:
             self.outbox.bind_owner(ref, user['id'])
         batch, chosen_ref = [], None
         waiting_identity = False
+        waiting_owners = set()
         for capture_id, payload, actor, owner in self.outbox.pending():
             ref = None
             if actor.startswith('key:'):
-                if actor in keys and actor not in invalid:
+                if not actor.startswith(OFFLINE_ACTOR_PREFIX) and actor in keys and actor not in invalid:
                     ref = actor
                 else:
                     ref = next((k for k, u in users.items() if owner is not None and u.get('id') == owner and k in keys and k not in invalid), None)
                 if ref is None:
                     waiting_identity = True
+                    if owner is not None:
+                        waiting_owners.add(owner)
                     continue
             selected = ref or 'anonymous'
             if chosen_ref is None:
@@ -242,7 +288,12 @@ class SyncService:
             if len(batch) == 50:
                 break
         if batch:
+            if not self._can_sync(generation):
+                return True
             status, data = self._transport('batch', keys.get(chosen_ref), batch)
+            if not self._can_sync(generation):
+                # 回执晚于离线切换。保留原编号，下一次由平台幂等确认。
+                return True
             if status in (401, 403):
                 with self.lock:
                     self.invalid.add(chosen_ref)
@@ -272,10 +323,20 @@ class SyncService:
             if confirmed != ids:
                 self.error = '部分上报未获确认，将自动重试'
                 return False
-        self.error = '有记录等待原拍摄账号密钥，请输入后补传' if waiting_identity else ''
-        if self._need_contexts:
+        owners = '、'.join(f'#{owner}' for owner in sorted(waiting_owners)[:5])
+        if identity_unavailable and waiting_identity:
+            self.error = '暂时无法核验拍摄账号，待同步记录已保留，将自动重试'
+            return False
+        if invalid and not (keys.keys() - invalid):
+            self.error = '密钥无效或权限不足，请输入原拍摄账号的有效密钥'
+        elif waiting_identity:
+            self.error = f'有记录等待原拍摄账号{owners}的密钥，请输入后补传'
+        else:
+            self.error = ''
+        # 尚未输入密钥时不预取联网选项，启动后可直接选择本地库。
+        if self._need_contexts and keys and not batch and self._can_sync(generation):
             status, data = self._transport('contexts')
-            if status == 200 and isinstance(data.get('contexts'), list):
+            if self._can_sync(generation) and status == 200 and isinstance(data.get('contexts'), list):
                 self.contexts = data['contexts']
                 self.outbox.set('contexts', self.contexts)
                 self._need_contexts = False

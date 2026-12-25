@@ -19,3 +19,28 @@ def tag_payload(*, entry=1, plan=1, row=None, number='A1', name='', population_i
 
 def tag_info(**kwargs):
     return parse_field_tag_response(json.dumps(tag_payload(**kwargs)))
+
+
+def write_tag_database(path, *rows, people=((1, '张三'), (7, '张三'), (9, '王小禾'))):
+    """只写虚构数据，结构与种质平台的挂牌库 v1 对齐。"""
+    import sqlite3
+    import zlib
+    from contextlib import closing
+
+    external = sum(row['source_reference'].get('kind') == 'external' for row in rows)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            PRAGMA application_id = 0x57465447;
+            PRAGMA user_version = 1;
+            CREATE TABLE manifest(exported_at TEXT, field_count INTEGER, external_count INTEGER, photographer_count INTEGER);
+            CREATE TABLE photographers(id INTEGER PRIMARY KEY, display_name TEXT);
+            CREATE TABLE tags(code TEXT PRIMARY KEY, payload BLOB) WITHOUT ROWID;
+        """)
+        db.execute("INSERT INTO manifest VALUES (?,?,?,?)",
+                   ('2026-12-25T09:10:00+08:00', len(rows) - external, external, len(people)))
+        db.executemany("INSERT INTO photographers VALUES (?,?)", people)
+        for row in rows:
+            payload = {k: v for k, v in row.items() if k not in ('material', 'population', 'entry_type', 'photographer')}
+            data = zlib.compress(json.dumps(payload, ensure_ascii=False).encode())
+            db.execute("INSERT INTO tags VALUES (?,?)", (row['code'], data))
+    return path

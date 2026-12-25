@@ -75,11 +75,16 @@ def parse_field_tag_response(payload) -> FieldTagInfo:
         data = json.loads(payload)
     except (UnicodeDecodeError, ValueError, TypeError) as exc:
         raise FieldTagError('服务器返回的内容不是有效 JSON') from exc
+    return parse_field_tag_data(data)
+
+
+def parse_field_tag_data(data) -> FieldTagInfo:
+    """联网查询和本地库都必须满足同一套田间行、材料及文件名约束。"""
     required = {'schema_version', 'code', 'planting_entry_id', 'planting_plan_id',
                 'current_material_no', 'global_material', 'membership', 'planting_population',
                 'section', 'row_no', 'year', 'location', 'photographer', 'is_ck', 'source_reference'}
     if not isinstance(data, dict) or not required <= data.keys() or type(data['schema_version']) is not int or data['schema_version'] != 2:
-        raise FieldTagError('挂牌服务缺少新版种植身份字段，请先升级平台接口')
+        raise FieldTagError('挂牌数据缺少新版种植身份字段，请更新接口或重新导出本地库')
     def positive(value):
         return type(value) is int and value > 0
     for key in ('planting_entry_id', 'planting_plan_id'):
@@ -90,7 +95,7 @@ def parse_field_tag_response(payload) -> FieldTagInfo:
         raise FieldTagError('挂牌缺少有效的种植年份、地点')
     person, population = data['photographer'], data['planting_population']
     if not isinstance(person, dict) or not positive(person.get('id')) or not isinstance(person.get('display_name'), str) or not person['display_name'].strip():
-        raise FieldTagError('挂牌服务未返回密钥所有者')
+        raise FieldTagError('挂牌缺少有效的拍摄人信息')
     if type(data['is_ck']) is not bool:
         raise FieldTagError('挂牌类型无效')
     is_ck = data['is_ck']

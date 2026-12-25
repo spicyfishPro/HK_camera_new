@@ -23,7 +23,7 @@ else:
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 from test_qr_ui import QApplication, MainWindow, _FakeScorer  # noqa: E402
-from capture_fixtures import tag_info
+from capture_fixtures import tag_info, tag_payload, write_tag_database
 from test_acquisition_metadata import sample_metadata  # noqa: E402
 from core.capture_pipeline import CaptureEvent  # noqa: E402
 from core.spike_workflow import StepStatus  # noqa: E402
@@ -43,6 +43,7 @@ def render(output: Path):
     app.setStyle("Fusion")
     app.setPalette(build_dark_palette())
     app.setStyleSheet(DARK_QSS)
+    render_offline(app, output)
     with patch("ui.capture_widget.BRISQUEScorer", return_value=_FakeScorer()):
         window = MainWindow()
     with tempfile.TemporaryDirectory(prefix="capture-ui-") as directory:
@@ -146,6 +147,60 @@ def render(output: Path):
         )
         window.close()
         settle(app)
+
+
+def render_offline(app, output):
+    """演示两个页签共用的本地库选择，使用临时虚构挂牌及拍摄人。"""
+    with tempfile.TemporaryDirectory(prefix="offline-ui-") as directory:
+        folder = Path(directory)
+        write_tag_database(
+            folder / "field-tags-20261225.sqlite3",
+            tag_payload(code="P123", row="006", number="RIL245", name="界面验证材料"),
+            people=((12, "测试拍摄人"),),
+        )
+        with patch("ui.capture_widget.BRISQUEScorer", return_value=_FakeScorer()), \
+                patch("ui.main_window.ROOT_USER", folder):
+            window = MainWindow()
+        try:
+            window.resize(1000, 600)
+            window.show()
+            window._cancel_auto_connect()
+            settle(app)
+            source = window.tag_source
+            source.source.setCurrentIndex(1)
+            source.photographer.setCurrentIndex(1)
+            tab = window.wheat_tab
+            tab._save_root = tab._save_dir = folder / "photos"
+            tab.btn_prefix_qr.click()
+            qr = cv2.QRCodeEncoder_create().encode("P123")
+            frame = np.full((800, 1000, 3), 255, np.uint8)
+            frame[150:650, 250:750] = cv2.cvtColor(
+                cv2.resize(qr, (500, 500), interpolation=cv2.INTER_NEAREST), cv2.COLOR_GRAY2BGR
+            )
+            cv2.putText(frame, "TEST", (30, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (70, 70, 70), 2)
+            tab._show_preview_frame(frame)
+            tab._on_workflow_start_requested()
+            for _ in range(15):
+                settle(app)
+                if not tab._qr_request_pending:
+                    break
+            if not tab.spike_panel.workflow.active:
+                raise RuntimeError("离线扫码未启动")
+            for width, height in ((1000, 600), (1366, 768)):
+                window.resize(width, height)
+                window._cancel_auto_connect()
+                settle(app)
+                tab.view.fit_to_window()
+                if (window.tabs.tabBar().geometry().intersects(source.geometry())
+                        or source.width() < source.minimumSizeHint().width()):
+                    raise RuntimeError("挂牌查询栏与采集页签重叠或裁切")
+                scale = os.environ.get("QT_SCALE_FACTOR", "1")
+                target = output / f"offline-{width}x{height}-scale{scale}.png"
+                if not window.grab().save(str(target)):
+                    raise RuntimeError(f"无法输出截图: {target}")
+        finally:
+            window.close()
+            settle(app)
 
 
 if __name__ == "__main__":
