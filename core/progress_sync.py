@@ -306,8 +306,17 @@ class SyncService:
                 device_ok = False
         return self._sync_legacy(keys, generation) and device_ok
 
+    def wake_enrollment(self):
+        # Do not requeue unrelated failed uploads on an application click.
+        with self.lock:
+            self._force_retry = True
+        self._wake.set()
+
     def _sync_device(self, generation):
         device = self.device
+        if not device.enrolled and device.enrollment.step():
+            self._refresh_at = time.monotonic() + 300
+            self._stale_grant = False
         if not device.enrolled:
             if device.device_id and self.outbox.device_batch(device.device_id):
                 device.check()

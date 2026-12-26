@@ -30,11 +30,11 @@ from device_fixtures import LabDevice
 
 
 def old_app(root: Path, work: Path):
-    old = Release("2.8")
+    old = Release("2.9")
     baseline = work / old.name
     with urllib.request.urlopen(old.url, timeout=60) as src, baseline.open("xb") as dst:
         shutil.copyfileobj(src, dst)
-    if file_hash(baseline) != "5c16b32073b99084ebf54b3a1d3f0a3694c80d131d1f19cbb534d1620c3d7bd1":
+    if file_hash(baseline) != "34e793cdfb2504abe9ebe7d807ba7ea6cb8bb541f9781dbbb5b7a5c89ee97636":
         raise ValueError("基准发行包不匹配")
     with zipfile.ZipFile(baseline) as z:
         z.extractall(root)
@@ -93,9 +93,10 @@ def check():
     verify_package(archive, APP_VERSION, digest, signature, extract=work / "signed")
     assert json.loads((work / "signed" / INFO).read_bytes())["git_commit"] == os.environ["GITHUB_SHA"]
     old_app(root, work)
-    # 2.8 没有更新器。仅给隔离的基准目录补上 2.9 受信任的更新器和清单。
-    shutil.copyfile(work / "signed" / INTERNAL / HELPER, root / INTERNAL / HELPER)
-    (root / MANIFEST).write_text(json.dumps(installed_files(root)), encoding="utf-8")
+    # Use the helper and manifest shipped by 2.9, without modifying that installation.
+    assert (root / INTERNAL / HELPER).is_file()
+    assert json.loads((root / MANIFEST).read_bytes()) == installed_files(root)
+    print("Verified unmodified 2.9 release, original update helper and manifest", flush=True)
     vault = WindowsVault()
     device = DeviceClient(vault)
     request = json.loads(device.application())

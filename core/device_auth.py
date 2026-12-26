@@ -16,13 +16,15 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from .device_credentials import WindowsVault
+from .enrollment import DeviceError, Enrollment
 
 API_PREFIX = "/seed-inventory/api/v1/capture-device/"
 STUDENT_BASE = 1 << 40
 
 
-class DeviceError(Exception):
-    """只允许面向拍摄人的安全错误，不传递原始证书、响应或私钥。"""
+# SHA-256 of the site's raw public verification key. Key rotation requires
+# a trusted client update or an explicitly verified offline import.
+ISSUER_SHA256 = "70d02c854ba7fe6fa2982fa9d19ffa80a63283ed01c9510efefa2a276e8ab689"
 
 
 def number(uid):
@@ -87,6 +89,7 @@ class DeviceClient:
         self._lock = threading.RLock()
         self._state = {}
         self._key = None
+        self.enrollment = Enrollment(self)
         self._error = ""
         try:
             raw = self._vault.read()
@@ -111,6 +114,10 @@ class DeviceClient:
             DeviceError,
         ):
             self._error = "设备凭据无法读取，请使用原 Windows 账号和电脑，切勿覆盖原凭据。"
+
+    @property
+    def credential_error(self):
+        return self._error
 
     @property
     def device_id(self):
@@ -152,7 +159,7 @@ class DeviceClient:
         if self._state.get("revoked"):
             raise DeviceError("该设备授权已吊销，请联系管理员。")
         if not self.device_id:
-            raise DeviceError("请打开「设备授权」导出申请并交给管理员。")
+            raise DeviceError("请打开「设备授权」联网申请或导出离线申请。")
 
     def _signed(self, data):
         return _encode({"data": data, "signature": self._key.sign(_encode(data)).hex()})
@@ -219,6 +226,8 @@ class DeviceClient:
             if not issuer:
                 raise DeviceError("首次离线导入需要管理员提供的 capture-issuer.pub 验签公钥。")
             data = self._verify(grant, issuer)
+            if online and not pinned and hashlib.sha256(bytes.fromhex(issuer)).hexdigest() != ISSUER_SHA256:
+                raise DeviceError("首次联网签发公钥不匹配，未安装授权。请联系管理员。")
             now = int(self._clock())
             old_expiry = self._state.get("grant", {}).get("data", {}).get("expires", 0)
             if data["expires"] < old_expiry:
@@ -236,6 +245,7 @@ class DeviceClient:
                 issuer=issuer,
                 seen=now if online else max(now, self._state["seen"]),
                 expired=0,
+                enrollment=None,
             )
 
     def check(self):
@@ -243,7 +253,7 @@ class DeviceClient:
         with self._lock:
             self._ready()
             if not self.enrolled:
-                raise DeviceError("尚未导入设备授权，请先领取管理员签发的授权。")
+                raise DeviceError("本机尚未授权，请联网申请或导入授权文件。")
             data = self._state["grant"]["data"]
             now = int(self._clock())
             if now < data["issued"] or now + 300 < self._state["seen"]:
@@ -299,7 +309,10 @@ class DeviceClient:
             "not_found": "未找到该挂牌，或材料已停用。",
             "throttled": "设备请求过于频繁，稍后将自动重试。",
         }
-        raise DeviceError(messages.get(str(reason), f"平台暂未接受请求（HTTP {status}）。"))
+        raise DeviceError(
+            messages.get(str(reason), f"平台暂未接受请求（HTTP {status}）。"),
+            reason=reason if (status, reason) in ((403, "expired"), (401, "unauthorized")) else "",
+        )
 
     def refresh(self):
         # Only the fixed trusted HTTPS endpoint can bootstrap an issuer online.

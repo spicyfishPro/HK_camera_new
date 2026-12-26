@@ -21,7 +21,7 @@
 python scripts/sign_update.py /path/to/RGB_Capture-v2.10-windows-x86_64.zip --key /private/path/update-ed25519.key
 ```
 
-4. 对同一个提交再次运行该工作流，`signed_run` 使用上一步构建的 GitHub Actions 运行编号，`signature` 填入 `.zip.sig` 文件的 128 位十六进制表示。该输入是公开的分离签名。此模式只验收原始包，不重新打包。Windows 测试从固定摘要的 2.8 基准目录开始，为它补充更新器及清单，然后运行签名包替换、启动及数据保护测试。
+4. 对同一个提交再次运行该工作流，`signed_run` 使用上一步构建的 GitHub Actions 运行编号，`signature` 填入 `.zip.sig` 文件的 128 位十六进制表示。该输入是公开的分离签名。此模式只验收原始包，不重新打包。Windows 测试从摘要固定的 2.9 公开发行包开始，用原包自带的更新器和清单运行签名包替换、启动及数据保护测试。
 5. 验收通过后，发布稳定标签对应的 ZIP、`.zip.sha256` 和 `.zip.sig`，设置为最新正式版。标签重建只会保留现有发行版或创建草稿。应保证最终附件就是经过测试的那一份。
 
 ## 验证范围

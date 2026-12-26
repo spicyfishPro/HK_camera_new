@@ -161,7 +161,7 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.signed_run }}
       - run: python -m pip install -r requirements.txt
-      - name: Verify signed upgrade from a 2.8 baseline and check preservation
+      - name: Verify signed upgrade from the official 2.9 release and check preservation
         env:
           UPDATE_SIGNATURE: ${{ inputs.signature }}
         run: python scripts/check_windows_update.py
