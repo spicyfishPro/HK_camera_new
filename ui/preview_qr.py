@@ -31,7 +31,7 @@ class PreviewScanner(QObject):
 
     def reset(self):
         self.epoch += 1
-        self._since = time.monotonic()
+        self._since = time.perf_counter()
         self._sampled = self._last = self._due = 0.0
         self._count = 0
         self.code = None
@@ -40,7 +40,7 @@ class PreviewScanner(QObject):
 
     @property
     def stale(self):
-        return bool(self._last and time.monotonic() - self._last > self.max_age)
+        return bool(self._last and time.perf_counter() - self._last > self.max_age)
 
     @property
     def stable(self):
@@ -49,7 +49,7 @@ class PreviewScanner(QObject):
         return None
 
     def offer(self, frame, stamp):
-        now = time.monotonic()
+        now = time.perf_counter()
         if (self.closed or self.busy or stamp < self._since or stamp <= self._sampled
                 or now - stamp > self.max_age or now < self._due):
             return False
@@ -77,7 +77,7 @@ class PreviewScanner(QObject):
         self.busy = False
         if self.closed or epoch != self.epoch:
             return
-        now = time.monotonic()
+        now = time.perf_counter()
         if now - stamp > self.max_age:
             self.reset()
             self.observed.emit(None, "识别结果已过期，请保持挂牌清晰")

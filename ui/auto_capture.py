@@ -137,11 +137,11 @@ class AutoCapture(QObject):
             tab._invalidate_qr_request()
         self.scan_error = problem
         if result:
-            self._last_read = time.monotonic()
+            self._last_read = time.perf_counter()
             self._saw_tag = True
             tab.view.show_qr_outline(result.points, 750)
         else:
-            if time.monotonic() - self._last_read > 2.5:
+            if time.perf_counter() - self._last_read > 2.5:
                 self.info = None
             tab.view.clear_qr_outline()
         if not self.scanner.stable:
@@ -259,7 +259,7 @@ class AutoCapture(QObject):
 
     def tick(self):
         if self.enabled and self._last_frame:
-            if time.monotonic() - self._last_frame > self.scanner.max_age:
+            if time.perf_counter() - self._last_frame > self.scanner.max_age:
                 self.invalidate(reason="预览已过期，请检查取流并保持挂牌清晰")
             elif self.scanner.stale and not self.scanner.busy and not self.tab._snap_in_flight:
                 # 快门核验期间主动暂停预览解码。取流仍新鲜时只撤销识别置信度，

@@ -92,6 +92,12 @@ class ContinuousCapture(unittest.TestCase):
         feed(t, card(*codes), times)
         self.assertTrue(pump(lambda: t.banner.kind == state), (t.banner.title.text(), t.banner.detail.text()))
 
+    def wait_for_terminal(self):
+        # Qt 分别向界面和测试观察者投递跨线程信号。等待同一张的两个槽都执行。
+        self.assertTrue(pump(lambda: not self.t._pending() and self.stream.shutters
+                             and self.events and self.events[-1].id == self.stream.shutters[-1]
+                             and self.events[-1].state in ("saved", "capture_failed")))
+
     def shoot(self, mark=12, code=None):
         t = self.t
         code = code or t._active_field_tag_code
@@ -99,7 +105,7 @@ class ContinuousCapture(unittest.TestCase):
         self.assertTrue(t.btn_snap.isEnabled(), t.banner.detail.text())
         n = len(self.stream.shutters)
         t.btn_snap.click()
-        self.assertTrue(pump(lambda: not t._pending()))
+        self.wait_for_terminal()
         self.assertEqual(len(self.stream.shutters), n + 1)
         self.assertEqual(self.events[-1].state, "saved", self.events[-1].message)
         t._err.assert_not_called()
@@ -211,7 +217,7 @@ class ContinuousCapture(unittest.TestCase):
         self.assertEqual(self.wf.saved_count, 3)
         with patch.object(t.brisque, "score_prepared", return_value=999):
             t.snap()
-            self.assertTrue(pump(lambda: not t._pending()))
+            self.wait_for_terminal()
         self.assertEqual(self.events[-1].state, "capture_failed")
         self.assertEqual(len(self.service.outbox.pending()), 3)
         self.assertEqual(old, {p.name: p.read_bytes() for p in t._save_dir.glob("*.png")})
@@ -224,7 +230,7 @@ class ContinuousCapture(unittest.TestCase):
         self.assertEqual(len(self.service.outbox.pending()), 3)
         t.pipeline._saver = save_bgr_atomic
         t.gallery.retry.click()
-        self.assertTrue(pump(lambda: not t._pending()))
+        self.wait_for_terminal()
         self.assertEqual(self.wf.current_step().rep, 3)
         self.shoot(220)
         self.assertTrue(self.wf.is_complete())
@@ -264,7 +270,7 @@ class ContinuousCapture(unittest.TestCase):
             with self.subTest(codes=codes):
                 self.stream.before_shutter = lambda: setattr(self.stream, "frame", card(*codes))
                 t.snap()
-                self.assertTrue(pump(lambda: not t._pending()))
+                self.wait_for_terminal()
                 self.assertEqual(self.events[-1].state, "capture_failed")
                 self.assertEqual(self.wf.current_step().rep, 1)
                 self.assertFalse(self.wf.current_step().overwrite_allowed)
@@ -421,7 +427,7 @@ class ContinuousCapture(unittest.TestCase):
             self.gate.set()
             self.assertTrue(pump(lambda: not self.scanner.busy))
             self.assertIsNone(self.scanner.code)
-        stamp = time.monotonic()
+        stamp = time.perf_counter()
         self.assertTrue(self.scanner.offer(frame, stamp))
         self.assertTrue(pump(lambda: not self.scanner.busy))
         self.scanner._due = 0
@@ -436,7 +442,7 @@ class ContinuousCapture(unittest.TestCase):
         self.see("P1")
         self.assertEqual(self.stream.shutters, [])
         QTest.keyPress(t.view, Qt.Key.Key_Space)
-        self.assertTrue(pump(lambda: not t._pending()))
+        self.wait_for_terminal()
         self.assertEqual(len(self.stream.shutters), 1)
         repeat = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Space,
                            Qt.KeyboardModifier.NoModifier, " ", True, 6)
@@ -463,7 +469,7 @@ class ContinuousCapture(unittest.TestCase):
         self.assertTrue(pump(lambda: bool(self.stream.shutters)))
         t.hide()
         self.gate.set()
-        self.assertTrue(pump(lambda: not t._pending()))
+        self.wait_for_terminal()
         self.assertEqual(self.events[-1].state, "capture_failed")
         self.assertFalse(t._save_root.exists())
         self.assertFalse(self.service.outbox.pending())
@@ -477,7 +483,7 @@ class ContinuousCapture(unittest.TestCase):
         self.see("P1")
         self.shoot()
         self.scanner._last -= self.scanner.max_age + 1
-        t.auto._last_frame = time.monotonic()
+        t.auto._last_frame = time.perf_counter()
         t._refresh_capture_capacity()
         self.assertFalse(t.btn_snap.isEnabled())
         feed(t, card("P1"), 2)

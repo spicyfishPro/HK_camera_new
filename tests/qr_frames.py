@@ -63,7 +63,11 @@ def feed(tab, frame, count=3, *, timeout=5):
         scanner._due = 0
         tab._show_preview_frame(frame.copy())
         if not scanner.busy:
-            raise AssertionError("模拟新帧未被处理")
+            raise AssertionError(
+                f"模拟新帧未被处理 visible={tab.isVisible()} enabled={tab.auto.enabled} "
+                f"in_flight={tab._snap_in_flight} frame={tab.auto._last_frame} "
+                f"since={scanner._since} sampled={scanner._sampled} due={scanner._due}"
+            )
     while scanner.busy and time.monotonic() < deadline:
         QApplication.processEvents()
         time.sleep(0.002)

@@ -270,7 +270,9 @@ class StreamWorker(QThread):
                             self._fresh_requests[request_id] = (requested_at, snapshot)
                     self._state.notify_all()
                 # 限频 + 降采样 + 校正后再 emit
-                now = time.monotonic()
+                # 与 PreviewScanner 统一使用高分辨率时钟。Windows Python 3.12
+                # 的 monotonic 可能将相邻多帧舍入成完全相同的时间戳。
+                now = time.perf_counter()
                 due = now - self._last_emit_ts >= self._emit_interval
                 if due and self._display_slot_available.is_set():
                     # 只有取流线程会 clear，主线程只会 set。

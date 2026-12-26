@@ -205,7 +205,7 @@ class FreshSnapshotTests(unittest.TestCase):
         worker = StreamWorker(camera)
         received = []
         # 模拟 Windows 上两次 monotonic 读取落在同一个 tick。
-        with patch.object(stream_worker_module, 'time', types.SimpleNamespace(monotonic=lambda: 1.0)):
+        with patch.object(stream_worker_module, 'time', types.SimpleNamespace(monotonic=lambda: 1.0, perf_counter=lambda: 1.0)):
             thread = threading.Thread(target=worker.run, daemon=True)
             request = threading.Thread(target=lambda: received.append(worker.fresh_snapshot('new', 1)))
             thread.start()

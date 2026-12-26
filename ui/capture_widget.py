@@ -1360,7 +1360,7 @@ class CaptureWidget(QWidget):
         """缓存与画面实际一致的已旋转预览帧。"""
         self._latest_preview_bgr = bgr
         self.view.set_bgr(bgr)
-        self.auto.offer(bgr, time.monotonic() if stamp is None else stamp)
+        self.auto.offer(bgr, time.perf_counter() if stamp is None else stamp)
 
     def _on_stream_error(self, msg: str) -> None:
         if self.sender() is not None and self.sender() is not self._stream:
