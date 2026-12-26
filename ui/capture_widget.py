@@ -48,6 +48,8 @@ from core.field_tag_lookup import (
     parse_field_tag_response,
 )
 from core.offline_tags import OfflineTagDatabase
+from core.device_auth import DeviceError, number as person_number
+from core.field_tag_lookup import parse_field_tag_data
 from core.paths import CALIB_DIR as _CALIB_DIR, LOGS_DIR as _LOG_DIR, CAPTURE_LOG as _CAPTURE_LOG
 from core.quality import BRISQUEScorer, DEFAULT_THRESHOLD
 from .spike_panel import SpikePanel, WHEAT_SIDES, GRAIN_SIDES
@@ -367,6 +369,7 @@ class CaptureWidget(QWidget):
     # 两个页签之间仅在内存中同步，不接入任何持久化配置。
     bearer_key_changed = pyqtSignal(str)
     tag_lock_changed = pyqtSignal()
+    _device_tag_done = pyqtSignal(int, object)
     # 手动设备操作接管后，取消主窗口尚未执行的启动自动流程。
     device_control_requested = pyqtSignal()
 
@@ -376,6 +379,8 @@ class CaptureWidget(QWidget):
         super().__init__(parent)
         self.mode: Mode = mode
         self.reporter = reporter
+        self._device = getattr(reporter, 'device', None)
+        self._person = None
         self._save_root: Optional[Path] = None
         self._report_context = None
         self._qr_info = None
@@ -449,6 +454,7 @@ class CaptureWidget(QWidget):
 
         self._build_ui()
         self._bind_signals()
+        self._device_tag_done.connect(self._start_resolved_tag)
         self._qr_detection_done.connect(self._on_qr_detection_done)
         self._qr_detection_failed.connect(self._on_qr_detection_failed)
         self.view.display_cleared.connect(self._on_preview_cleared)
@@ -1052,6 +1058,10 @@ class CaptureWidget(QWidget):
 
     # ============================== 品种名来源 ==============================
 
+    def set_registration(self, person):
+        if not self.spike_panel.workflow.active:
+            self._person = dict(person) if person else None
+
     def set_tag_source(self, offline, database, photographer_id, error=""):
         """主窗口在两个页签都空闲时统一更新查询方式。"""
         if self.spike_panel.workflow.active:
@@ -1109,9 +1119,10 @@ class CaptureWidget(QWidget):
         self.btn_prefix_manual.setEnabled(not locked)
         self.btn_prefix_qr.setEnabled(not locked)
         self.le_prefix.setEnabled(not locked and not qr_mode)
-        self.lbl_bearer_key.setVisible(not self._offline)
-        self.le_bearer_key.setVisible(not self._offline)
-        self.le_bearer_key.setEnabled(not locked and not self._offline)
+        personal = not self._device and not self._offline
+        self.lbl_bearer_key.setVisible(bool(personal))
+        self.le_bearer_key.setVisible(bool(personal))
+        self.le_bearer_key.setEnabled(bool(personal and not locked))
         self.sp_planting_year.setEnabled(False)
         self.cb_planting_location.setEnabled(False)
         self.tag_lock_changed.emit()
@@ -1410,6 +1421,8 @@ class CaptureWidget(QWidget):
         self.cb_format.setEnabled(not pending and not (wf and wf.active))
 
     def snap(self) -> None:
+        if self._device and not self._check_tag_source():
+            return
         click_t0 = time.perf_counter()
         if self._snap_in_flight or self._closing or self._shutting_down:
             return
@@ -1734,12 +1747,15 @@ class CaptureWidget(QWidget):
 
     def _planting_snapshot(self):
         snapshot = self._qr_info.snapshot()
+        if self._device:
+            snapshot["authorized_device_id"] = self._device.device_id
+            snapshot["attribution"] = "self_reported"
         if self._offline:
             snapshot["offline_exported_at"] = self._tag_db.exported_at.isoformat()
         return snapshot
 
     def _register_progress_key(self):
-        if self.reporter and not self._offline:
+        if self.reporter and not self._offline and not self._device:
             self.reporter.register_key(self.le_bearer_key.text())
 
     def _retry_progress_sync(self):
@@ -1763,12 +1779,23 @@ class CaptureWidget(QWidget):
 
     def _refresh_sync_status(self):
         local_failure = bool(self.reporter and self.reporter.failed_local)
-        self.btn_sync_retry.setVisible(not self._offline or local_failure)
-        self.btn_sync_retry.setText("重试写入队列" if self._offline else "重试同步")
+        self.btn_sync_retry.setVisible(bool(self._device or not self._offline or local_failure))
+        self.btn_sync_retry.setText("重试写入队列" if self._offline and not self._device else "重试同步")
         if not self.reporter:
             return
         try:
             count, rejected = self.reporter.outbox.summary()
+            if self._device:
+                error = self.reporter.device_error or self.reporter.error or rejected
+                if local_failure:
+                    error = "本地统计队列写入失败，照片已保存，请检查磁盘后重试"
+                if self.reporter.outbox.legacy_waiting():
+                    error = (error + "\n" if error else "") + "旧版个人记录请在「设备授权」中补传"
+                source = "本地查码" if self._offline else "联网查码"
+                message = f"{source} · 待同步 {count} 条 · 有网自动补传"
+                self.lbl_sync.setText(message + ("\n" + error if error else ""))
+                self.lbl_sync.setToolTip(f"最近同步 {self.reporter.last_success or '—'}")
+                return
             if self._offline:
                 message = f"本地库 · 待同步 {count} 条 · 已暂停联网"
                 if local_failure:
@@ -1804,7 +1831,12 @@ class CaptureWidget(QWidget):
         self.cb_format.setCurrentText(storage.extension.upper())
         person = {}
         if self.reporter:
-            if self._offline:
+            if self._device:
+                try:
+                    person = self.reporter.device_snapshot(info.photographer)
+                except DeviceError as exc:
+                    raise StorageError(str(exc)) from None
+            elif self._offline:
                 person = self.reporter.offline_snapshot(info.photographer["id"])
             else:
                 person = self.reporter.snapshot(self.le_bearer_key.text())
@@ -2406,6 +2438,19 @@ class CaptureWidget(QWidget):
             self._start_from_field_tag_qr()
 
     def _check_tag_source(self):
+        if self._device:
+            try:
+                self._device.check()
+            except DeviceError as exc:
+                self.view.show_warning(str(exc), 6000)
+                return False
+            if self._offline and not self._tag_db:
+                self.view.show_warning(self._tag_db_error or "请先选择本地挂牌库", 6000)
+                return False
+            if not self._person or (self._qr_info and self._qr_info.photographer != self._person):
+                self.view.show_warning("请在右上角输入完整姓名并登记拍摄人", 6000)
+                return False
+            return True
         if self._offline:
             if self._tag_db is None:
                 self.view.show_warning(self._tag_db_error or "请先选择离线挂牌库", 6000)
@@ -2428,7 +2473,14 @@ class CaptureWidget(QWidget):
         self._qr_info = None
         self._row_storage = None
         self._report_context = None
-        if not self._offline:
+        if self._device:
+            if self._offline and not self._tag_db:
+                message = self._tag_db_error or "请选择本地挂牌库。"
+            elif not self._person:
+                message = "请先确认设备授权，在右上角输入姓名并登记。"
+            else:
+                message = f"拍摄人 {self._person['display_name']} · {person_number(self._person['id'])}，请扫码或输入挂牌号。"
+        elif not self._offline:
             message = "请扫码或输入挂牌号，联网确认田间行后开始。"
         elif not self._tag_db:
             message = self._tag_db_error or "请先选择离线挂牌库。"
@@ -2516,6 +2568,30 @@ class CaptureWidget(QWidget):
 
     def _lookup_field_tag(self, request_id: int, code: str) -> None:
         if request_id != self._qr_request_id or not self._qr_request_pending or self._shutting_down:
+            return
+        if self._device:
+            person = self._person
+            if self._offline:
+                try:
+                    info = self._tag_db.device_lookup(code, person)
+                except FieldTagError as exc:
+                    self._on_qr_detection_failed(request_id, str(exc))
+                else:
+                    self._start_resolved_tag(request_id, info)
+            else:
+                def lookup():
+                    try:
+                        info = parse_field_tag_data(self._device.tag(code, person))
+                    except (DeviceError, FieldTagError) as exc:
+                        if not self._shutting_down:
+                            self._qr_detection_failed.emit(request_id, str(exc))
+                    except Exception:
+                        if not self._shutting_down:
+                            self._qr_detection_failed.emit(request_id, "联网查码失败，请检查网络和授权")
+                    else:
+                        if not self._shutting_down:
+                            self._device_tag_done.emit(request_id, info)
+                threading.Thread(target=lookup, daemon=True, name="capture-tag").start()
             return
         if not self._offline:
             self._request_field_tag_api(request_id, code)
@@ -2630,6 +2706,14 @@ class CaptureWidget(QWidget):
     def _start_resolved_tag(self, request_id, info):
         if request_id != self._qr_request_id or not self._qr_request_pending or self._shutting_down:
             return
+        if self._device:
+            try:
+                self._device.check()
+                if self._person != info.photographer:
+                    raise DeviceError("登记人已改变，请重新核对姓名。")
+            except DeviceError as exc:
+                self._on_qr_detection_failed(request_id, str(exc))
+                return
         if info.code != self._qr_request_code:
             self._on_qr_detection_failed(request_id, "返回的挂牌与请求不一致，不能开始采集")
             return
@@ -2641,7 +2725,7 @@ class CaptureWidget(QWidget):
             return
         self._qr_info = info
         self._active_field_tag_code = info.code
-        if self.reporter and not self._offline:
+        if self.reporter and not self._offline and not self._device:
             self.reporter.register_key(self.le_bearer_key.text(), info.photographer)
         self.sp_planting_year.setValue(info.year)
         self.cb_planting_location.setEditText(info.location)
@@ -2649,8 +2733,10 @@ class CaptureWidget(QWidget):
         population = info.planting_population['name'] if info.planting_population else '无群体'
         name = info.global_material['name'] or '未填写名称'
         replicate = info.section.get('replicate') if info.section else None
+        attribution = (f"登记人 {self._person['display_name']} · {person_number(self._person['id'])}\n"
+                       if self._device else "")
         self.lbl_planting_info.setText(
-            f"{info.year} · {info.location} · {population}\n"
+            attribution + f"{info.year} · {info.location} · {population}\n"
             f"当前编号 {info.accession_no} · {name}\n"
             f"第 {info.row_no} 行 · 挂牌 {info.code}" + (f" · 田间重复 {replicate}" if replicate else ''))
         ok, reason = self._spike_precheck()

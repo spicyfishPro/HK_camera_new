@@ -1,4 +1,4 @@
-"""采集元数据持久队列与后台同步。凭证只存于进程内存。"""
+"""采集元数据持久队列。旧密钥仅留在内存，设备密钥由操作系统保护。"""
 from __future__ import annotations
 
 import hashlib
@@ -15,6 +15,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from .device_auth import DeviceError
+
+DEVICE_PREFIX = 'key:device-v1:'
 API_ROOT = 'https://wheat.cau.edu.cn/seed-inventory/api/v1/capture-progress/'
 # 保留 key: 前缀，使旧客户端打开同一队列时也不会把离线记录当匿名设备上报。
 OFFLINE_ACTOR_PREFIX = 'key:offline:'
@@ -69,17 +72,51 @@ class Outbox:
             db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (name, json.dumps(value, ensure_ascii=False)))
 
     def enqueue(self, payload, actor, owner=None):
+        # Older releases only select "pending" and reset "rejected". Keep
+        # device work invisible to both paths, even if 2.6 reopens this file.
+        device = actor.startswith(DEVICE_PREFIX)
+        if device and (owner is not None or actor != DEVICE_PREFIX + str(payload.get("device_id"))):
+            raise ValueError("设备记录不能绑定个人密钥或其他设备")
+        if not device and ("person_id" in payload or "person_name" in payload):
+            raise ValueError("设备登记记录不能改用旧版通道")
+        state = "device_pending" if device else "pending"
         body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         with self.lock, self.connect() as db:
             existing = db.execute('SELECT payload, actor FROM records WHERE id=?', (payload['capture_id'],)).fetchone()
             if existing and existing != (body, actor):
                 raise ValueError('本地拍摄编号冲突')
-            db.execute('INSERT OR IGNORE INTO records(id,payload,actor,owner) VALUES (?,?,?,?)',
-                       (payload['capture_id'], body, actor, owner))
+            db.execute('INSERT OR IGNORE INTO records(id,payload,actor,owner,state) VALUES (?,?,?,?,?)',
+                       (payload['capture_id'], body, actor, owner, state))
 
-    def pending(self):
+    def device_batch(self, device_id):
         with self.lock, self.connect() as db:
-            return db.execute('SELECT id,payload,actor,owner FROM records WHERE state="pending" ORDER BY rowid').fetchall()
+            return db.execute(
+                'SELECT id,payload FROM records WHERE state="device_pending" AND actor=? AND owner IS NULL ORDER BY rowid LIMIT 50',
+                (DEVICE_PREFIX + device_id,)
+            ).fetchall()
+
+    def other_device_waiting(self, device_id):
+        with self.lock, self.connect() as db:
+            return bool(db.execute(
+                'SELECT 1 FROM records WHERE state!="sent" AND actor LIKE ? AND actor!=? LIMIT 1',
+                (DEVICE_PREFIX + '%', DEVICE_PREFIX + device_id)
+            ).fetchone())
+
+    def legacy_waiting(self):
+        with self.lock, self.connect() as db:
+            return bool(db.execute(
+                'SELECT 1 FROM records WHERE state!="sent" AND actor LIKE "key:%" AND actor NOT LIKE ? LIMIT 1',
+                (DEVICE_PREFIX + '%',)
+            ).fetchone())
+
+    def pending(self, *, legacy_only=False):
+        with self.lock, self.connect() as db:
+            query = 'SELECT id,payload,actor,owner FROM records WHERE state IN ("pending", "device_pending")'
+            params = ()
+            if legacy_only:
+                query += ' AND state="pending" AND actor NOT LIKE ?'
+                params = (DEVICE_PREFIX + '%',)
+            return db.execute(query + ' ORDER BY rowid', params).fetchall()
 
     def update(self, capture_id, state, error=''):
         with self.lock, self.connect() as db:
@@ -88,12 +125,13 @@ class Outbox:
     def summary(self):
         with self.lock, self.connect() as db:
             count = db.execute('SELECT count(*) FROM records WHERE state!="sent"').fetchone()[0]
-            rejected = db.execute('SELECT error FROM records WHERE state="rejected" LIMIT 1').fetchone()
+            rejected = db.execute('SELECT error FROM records WHERE state IN ("rejected","device_rejected") LIMIT 1').fetchone()
             return count, rejected[0] if rejected else ''
 
     def retry(self):
         with self.lock, self.connect() as db:
             db.execute('UPDATE records SET state="pending",error="" WHERE state="rejected"')
+            db.execute('UPDATE records SET state="device_pending",error="" WHERE state="device_rejected"')
 
     def bind_owner(self, actor, owner):
         with self.lock, self.connect() as db:
@@ -101,7 +139,11 @@ class Outbox:
 
 
 class SyncService:
-    def __init__(self, folder: Path, *, transport=None, start=True):
+    def __init__(self, folder: Path, *, transport=None, start=True, device=None):
+        self.device = device
+        self.device_error = ''
+        self._refresh_at = 0
+        self._stale_grant = False
         self.outbox = Outbox(folder / 'progress.sqlite3')
         self.device_id = self.outbox.get('device_id') or str(uuid4())
         self.outbox.set('device_id', self.device_id)
@@ -178,6 +220,11 @@ class SyncService:
         return {'actor': OFFLINE_ACTOR_PREFIX + str(owner), 'owner': owner,
                 'device_id': self.device_id, 'device_model': self.device_model}
 
+    def device_snapshot(self, person):
+        device_id = self.device.check()
+        return {'actor': DEVICE_PREFIX + device_id, 'device_id': device_id, 'device_model': self.device_model,
+                'person_id': person['id'], 'person_name': person['display_name']}
+
     def record(self, job):
         context = job.reporting
         if not context or context.get('is_ck'):
@@ -192,7 +239,9 @@ class SyncService:
         if context.get('schema_version') == 2:
             payload.update({key: context[key] for key in ('schema_version', 'planting_entry_id',
                 'planting_plan_id', 'global_material_id', 'membership_id', 'planting_population_id', 'section_id')})
-        if context['actor'].startswith(OFFLINE_ACTOR_PREFIX):
+        if context['actor'].startswith(DEVICE_PREFIX):
+            payload.update(person_id=context['person_id'], person_name=context['person_name'])
+        elif context['actor'].startswith(OFFLINE_ACTOR_PREFIX):
             payload['offline_photographer_id'] = context['owner']
         item = (payload, context['actor'], context.get('owner'))
         try:
@@ -205,6 +254,7 @@ class SyncService:
                 self.error = '本地统计队列写入失败；照片已保存，请保留程序并检查磁盘后重试'
 
     def retry(self):
+        self._stale_grant = True
         if not self.offline:
             self.outbox.retry()
         with self.lock:
@@ -243,6 +293,66 @@ class SyncService:
                 self.failed_local.pop(capture_id, None)
         if not self._can_sync(generation):
             return True
+        device_ok = True
+        if self.device:
+            try:
+                self._sync_device(generation)
+                if self.outbox.other_device_waiting(self.device.device_id):
+                    self.device_error = '部分记录属于其他设备，请回原拍照电脑和 Windows 账号补传'
+                else:
+                    self.device_error = ''
+            except DeviceError as exc:
+                self.device_error = str(exc)
+                device_ok = False
+        return self._sync_legacy(keys, generation) and device_ok
+
+    def _sync_device(self, generation):
+        device = self.device
+        if not device.enrolled:
+            if device.device_id and self.outbox.device_batch(device.device_id):
+                device.check()
+            return
+        rows = self.outbox.device_batch(device.device_id)
+        # A local lookup remains local, even while this worker checks for a
+        # renewal/revocation or drains an outbox after the network comes back.
+        if time.monotonic() >= self._refresh_at or self._stale_grant:
+            self._stale_grant = False
+            self._refresh_at = time.monotonic() + 300
+            try:
+                device.refresh()
+            except DeviceError:
+                self._refresh_at = time.monotonic() + 30
+                if not device.enrolled:
+                    raise
+                if not rows:
+                    return
+        if not rows or not self._can_sync(generation):
+            return
+        batch = [json.loads(raw) for _, raw in rows]
+        if any(r.get('device_id') != device.device_id or r.get('capture_id') != cid
+               for (cid, _), r in zip(rows, batch)):
+            raise DeviceError("设备记录与本机不符，请核对原拍照电脑。")
+        response = device.call('batch', {'records': batch})
+        if not self._can_sync(generation):
+            return
+        results = response.get('results')
+        if (not isinstance(results, list) or len(results) != len(rows)
+                or not all(isinstance(item, dict) and isinstance(item.get('capture_id'), str)
+                           and item.get('status') in ('accepted', 'duplicate', 'rejected') for item in results)
+                or {item['capture_id'] for item in results} != {cid for cid, _ in rows}):
+            raise DeviceError('平台回执不完整，记录已保留，将自动重试。')
+        successful = False
+        for item in results:
+            if item['status'] == 'rejected':
+                self.outbox.update(item['capture_id'], 'device_rejected', str(item.get('detail', '记录被拒绝'))[:300])
+            else:
+                self.outbox.update(item['capture_id'], 'sent')
+                successful = True
+        if successful:
+            self.last_success = datetime.now().astimezone().strftime('%m-%d %H:%M:%S')
+            self.outbox.set('last_success', self.last_success)
+
+    def _sync_legacy(self, keys, generation):
         identity_unavailable = False
         # 获取本人身份后可允许同账号轮换密钥继续补传。
         for ref, key in keys.items():
@@ -268,7 +378,7 @@ class SyncService:
         batch, chosen_ref = [], None
         waiting_identity = False
         waiting_owners = set()
-        for capture_id, payload, actor, owner in self.outbox.pending():
+        for capture_id, payload, actor, owner in self.outbox.pending(legacy_only=True):
             ref = None
             if actor.startswith('key:'):
                 if not actor.startswith(OFFLINE_ACTOR_PREFIX) and actor in keys and actor not in invalid:
@@ -284,7 +394,11 @@ class SyncService:
             if chosen_ref is None:
                 chosen_ref = selected
             if chosen_ref == selected:
-                batch.append(json.loads(payload))
+                record = json.loads(payload)
+                if 'person_id' in record or 'person_name' in record:
+                    self.outbox.update(capture_id, 'rejected', '设备记录身份异常，已阻止用旧版通道上报。')
+                    continue
+                batch.append(record)
             if len(batch) == 50:
                 break
         if batch:
@@ -361,7 +475,7 @@ class SyncService:
             except Exception:
                 self.error = '同步暂不可用，请检查网络与本地磁盘；队列将保留并重试'
                 ok = False
-            delay = 2 if ok else min(300, max(5, delay * 2))
+            delay = 2 if ok else min(30 if self.device else 300, max(5, delay * 2))
             retry_at = 0 if ok else time.monotonic() + delay
 
     def close(self):

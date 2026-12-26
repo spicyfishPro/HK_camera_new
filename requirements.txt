@@ -8,6 +8,10 @@ opencv-contrib-python==4.13.0.92
 numpy==2.4.4
 # 该版本要求 Python >= 3.12；Windows 打包环境需保持一致
 tifffile==2026.7.14
+# 设备授权签名与验签，Windows 使用系统 DPAPI 保护每台机器的私钥。
+cryptography==48.0.1
+cffi==2.1.1
+pycparser==3.12
 
 # 打包用(运行不需要,只在生成 exe 时用)
 pyinstaller==6.20.0

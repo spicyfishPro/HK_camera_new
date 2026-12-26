@@ -64,6 +64,7 @@ class OfflineTagDatabase:
     external_count: int
     photographers: tuple[tuple[int, str], ...]
     _version: tuple
+    device_people: tuple[tuple[int, str, str], ...] = ()
 
     @classmethod
     def open(cls, path: Path) -> OfflineTagDatabase:
@@ -99,13 +100,47 @@ class OfflineTagDatabase:
                     or any(type(uid) is not int or uid <= 0 or not isinstance(name, str)
                            or not name.strip() for uid, name in people)):
                 raise FieldTagError("本地库拍摄人名单为空或无效，请重新导出")
-        return cls(path, exported_at, fields, external, people, version)
+            # v2.6 files have no separate device roster. Their original numeric IDs
+            # stay valid and are rechecked on upload. Students never appear in the
+            # older, personal-key-only list.
+            if "device_people" in tables:
+                candidates = tuple(db.execute("SELECT id, name, year FROM device_people ORDER BY id"))
+            else:
+                candidates = tuple((uid, label, "") for uid, label in people)
+            if (len({r[0] for r in candidates}) != len(candidates)
+                    or any(type(uid) is not int or not 0 < uid < 2**53 or not isinstance(label, str)
+                           or not 1 <= len(label) <= 160 or not label.isprintable() or not label.strip()
+                           or not isinstance(year, str) or (year and not (year.isascii() and year.isdigit()
+                                                                       and len(year) == 4))
+                           for uid, label, year in candidates)):
+                raise FieldTagError("设备拍摄名单无效，请重新导出")
+        return cls(path, exported_at, fields, external, people, version, candidates)
+
+    def find_people(self, name):
+        from .device_auth import validated_candidates
+
+        return validated_candidates([
+            {"id": uid, "display_name": label, "year": year}
+            for uid, label, year in self.device_people if label == name
+        ], name)
+
+    def device_lookup(self, code, person):
+        uid = person["id"]
+        name = person["display_name"]
+        if type(uid) is not int or not any(
+                key == uid and label == name for key, label, _ in self.device_people):
+            raise FieldTagError("登记人不属于当前挂牌库，请重新登记")
+        return self._lookup(code, uid, name)
 
     def lookup(self, code: str, photographer_id: int) -> FieldTagInfo:
         code = normalize_field_tag_code(code)
         name = dict(self.photographers).get(photographer_id)
         if type(photographer_id) is not int or not name:
             raise FieldTagError("请从本地库中选择自己的拍摄账号")
+        return self._lookup(code, photographer_id, name)
+
+    def _lookup(self, code, photographer_id, name):
+        code = normalize_field_tag_code(code)
         with _open_readonly(self.path, self._version) as (db, _):
             rows = db.execute("SELECT payload FROM tags WHERE code=? LIMIT 2", (code,)).fetchall()
         if not rows:

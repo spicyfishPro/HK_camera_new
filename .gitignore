@@ -24,3 +24,10 @@ field-tags*.sqlite3*
 .DS_Store
 .idea/
 .vscode/
+
+*.rgb-request
+*.rgb-grant
+capture-issuer.pub
+capture-signing.key
+seed-ro.token
+device-v1.dat

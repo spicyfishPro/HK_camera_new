@@ -26,6 +26,8 @@ class StartupConnectionTests(unittest.TestCase):
         self.enumerate.return_value = [device()]
         self.worker = self.enterContext(patch("ui.capture_widget.StreamWorker"))
         self.worker.return_value.isRunning.return_value = False
+        # A just-started worker has no frame when the capacity timer first runs.
+        self.worker.return_value.latest_frame = None
         self.window = MainWindow()
         self.addCleanup(self.window.close)
         for tab in (self.window.wheat_tab, self.window.grain_tab):
@@ -192,7 +194,11 @@ class StartupConnectionTests(unittest.TestCase):
             connections.append(time.perf_counter())
             return self.connect(self.window.wheat_tab)
         self.window.wheat_tab.camera.connect.side_effect = connect
-        self.worker.return_value.start.side_effect = lambda: streams.append(time.perf_counter())
+        def start_stream():
+            streams.append(time.perf_counter())
+            # Exercise the overlapping timer deterministically, also on busy runners.
+            self.window.wheat_tab._refresh_capture_capacity()
+        self.worker.return_value.start.side_effect = start_stream
         while not streams and time.perf_counter() - started < 4:
             self.app.processEvents()
             time.sleep(0.005)

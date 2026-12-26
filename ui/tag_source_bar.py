@@ -19,7 +19,7 @@ class _Choice(QComboBox):
 class TagSourceBar(QWidget):
     changed = pyqtSignal()
 
-    def __init__(self, directory: Path, parent=None):
+    def __init__(self, directory: Path, parent=None, *, reporter=None):
         super().__init__(parent)
         self.directory = directory
         self.database: OfflineTagDatabase | None = None
@@ -45,10 +45,22 @@ class TagSourceBar(QWidget):
         self.photographer.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         layout.addWidget(QLabel("数据源"))
         layout.addWidget(self.source)
-        self.local_controls = (self.summary, self.browse, self.person_label, self.photographer)
+        self.registration = None
+        if reporter is not None and getattr(reporter, "device", None):
+            from .device_access import Registration
+            self.registration = Registration(reporter, self)
+            self.source.setItemText(1, "本地库")
+            self.source.setMinimumWidth(96)
+            self.source.setToolTip("本地库仅在电脑上查询挂牌，联网后后台自动补传记录")
+            self.local_controls = (self.summary, self.browse)
+        else:
+            self.local_controls = (self.summary, self.browse, self.person_label, self.photographer)
         for control in self.local_controls:
             control.hide()
             layout.addWidget(control)
+        if self.registration:
+            layout.addWidget(self.registration)
+            self.registration.changed.connect(self.changed)
         self.source.currentIndexChanged.connect(self._change_mode)
         self.photographer.currentIndexChanged.connect(self._change_person)
         self.browse.clicked.connect(self._browse)
@@ -95,13 +107,14 @@ class TagSourceBar(QWidget):
         with QSignalBlocker(self.photographer):
             self.photographer.clear()
             self.photographer.addItem("请选择拍摄人", None)
-            if database:
+            if database and not self.registration:
                 for uid, name in database.photographers:
                     self.photographer.addItem(f"#{uid}  {name}", uid)
         self.photographer.setEnabled(database is not None)
         if database:
             total = database.field_count + database.external_count
-            self.summary.setText(f"{database.exported_at:%Y-%m-%d %H:%M} · {total:,} 个挂牌")
+            self.summary.setText(f"{database.exported_at:%m/%d %H:%M} · {total:,}" if self.registration else
+                                 f"{database.exported_at:%Y-%m-%d %H:%M} · {total:,} 个挂牌")
             self.summary.setToolTip(
                 f"{database.path}\n导出时间 {database.exported_at.isoformat()}\n"
                 f"田间 {database.field_count:,}（含 CK） · 外部 {database.external_count:,}"
@@ -109,7 +122,10 @@ class TagSourceBar(QWidget):
         else:
             self.summary.setText("未载入挂牌库")
             self.summary.setToolTip(error)
-        self._change_person()
+        if self.registration:
+            self.registration.source_changed(self.offline, database)
+        else:
+            self._change_person()
         self.updateGeometry()
 
     def _change_person(self):

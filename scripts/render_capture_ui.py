@@ -22,7 +22,10 @@ else:
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
-from test_qr_ui import QApplication, MainWindow, _FakeScorer  # noqa: E402
+from test_qr_ui import QApplication, _FakeScorer  # noqa: E402
+from device_fixtures import LabDevice  # noqa: E402
+from ui.main_window import MainWindow  # noqa: E402
+from core.progress_sync import SyncService  # noqa: E402
 from capture_fixtures import tag_info, tag_payload, write_tag_database
 from test_acquisition_metadata import sample_metadata  # noqa: E402
 from core.capture_pipeline import CaptureEvent  # noqa: E402
@@ -44,9 +47,17 @@ def render(output: Path):
     app.setPalette(build_dark_palette())
     app.setStyleSheet(DARK_QSS)
     render_offline(app, output)
-    with patch("ui.capture_widget.BRISQUEScorer", return_value=_FakeScorer()):
-        window = MainWindow()
     with tempfile.TemporaryDirectory(prefix="capture-ui-") as directory:
+        folder = Path(directory)
+        lab = LabDevice()
+        lab.handler = lambda *_: (200, {"matches": [{"id": 1, "display_name": "张三"}]})
+        with patch("ui.capture_widget.BRISQUEScorer", return_value=_FakeScorer()), \
+                patch("ui.main_window.ROOT_USER", folder):
+            window = MainWindow(reporter=SyncService(folder / "queue", start=False, device=lab.client))
+        window._cancel_auto_connect()
+        window.tag_source.registration.name.setText("张三")
+        window.tag_source.registration.submit()
+        settle(app)
         tab = window.wheat_tab
         tab.camera.is_connected = lambda: True
         tab._save_dir = Path(directory)
@@ -160,7 +171,7 @@ def render_offline(app, output):
         )
         with patch("ui.capture_widget.BRISQUEScorer", return_value=_FakeScorer()), \
                 patch("ui.main_window.ROOT_USER", folder):
-            window = MainWindow()
+            window = MainWindow(reporter=SyncService(folder / 'queue', start=False, device=LabDevice().client))
         try:
             window.resize(1000, 600)
             window.show()
@@ -168,7 +179,8 @@ def render_offline(app, output):
             settle(app)
             source = window.tag_source
             source.source.setCurrentIndex(1)
-            source.photographer.setCurrentIndex(1)
+            source.registration.name.setText('测试拍摄人')
+            source.registration.submit()
             tab = window.wheat_tab
             tab._save_root = tab._save_dir = folder / "photos"
             tab.btn_prefix_qr.click()

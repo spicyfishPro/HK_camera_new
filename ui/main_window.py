@@ -14,6 +14,7 @@ from core.capture_pipeline import CapturePipeline
 from core.camera import CameraError
 from core.paths import ROOT_USER
 from core.progress_sync import SyncService
+from core.device_auth import DeviceClient
 
 log = logging.getLogger(__name__)
 
@@ -29,7 +30,7 @@ class MainWindow(QMainWindow):
         self._fit_to_screen()
 
         self.tabs = QTabWidget()
-        self.reporter = reporter if reporter is not None else SyncService(ROOT_USER / 'capture-progress')
+        self.reporter = reporter if reporter is not None else SyncService(ROOT_USER / 'capture-progress', device=DeviceClient())
         self.pipeline = CapturePipeline(self.capture_event.emit, primary_saved=self.reporter.record)
         self.wheat_tab = CaptureWidget(mode="wheat", pipeline=self.pipeline, reporter=self.reporter)
         self.grain_tab = CaptureWidget(mode="grain", pipeline=self.pipeline, reporter=self.reporter)
@@ -46,12 +47,14 @@ class MainWindow(QMainWindow):
         )
         self.tabs.addTab(self.wheat_tab, "麦穗采集")
         self.tabs.addTab(self.grain_tab, "籽粒采集")
-        self.tag_source = TagSourceBar(ROOT_USER)
+        self.tag_source = TagSourceBar(ROOT_USER, reporter=self.reporter)
         self.tabs.setCornerWidget(self.tag_source)
         self.tag_source.changed.connect(self._apply_tag_source)
         for tab in (self.wheat_tab, self.grain_tab):
             tab.tag_lock_changed.connect(self._refresh_tag_lock)
         self.setCentralWidget(self.tabs)
+        if self.tag_source.registration:
+            self._apply_tag_source()
 
         bar = QStatusBar()
         self.setStatusBar(bar)
@@ -78,8 +81,13 @@ class MainWindow(QMainWindow):
 
     def _apply_tag_source(self):
         source = self.tag_source
-        self.reporter.set_offline(source.offline)
+        # This switch controls lookup only for licensed devices. The original
+        # personal-key queue still supports the previous explicit offline policy.
+        if not source.registration:
+            self.reporter.set_offline(source.offline)
         for tab in (self.wheat_tab, self.grain_tab):
+            if source.registration:
+                tab.set_registration(source.registration.person)
             tab.set_tag_source(source.offline, source.database,
                                source.photographer.currentData(), source.error)
 

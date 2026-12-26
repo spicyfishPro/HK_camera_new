@@ -21,6 +21,9 @@ PACKAGES = {
     "opencv-contrib-python": "runtime",
     "numpy": "runtime",
     "tifffile": "runtime",
+    "cryptography": "runtime",
+    "cffi": "runtime",
+    "pycparser": "runtime",
     "pyinstaller": "build tool and bundled bootloader",
     "pyinstaller-hooks-contrib": "build tool and runtime hooks",
 }
