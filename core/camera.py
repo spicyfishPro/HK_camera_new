@@ -7,8 +7,6 @@ from __future__ import annotations
 
 import ctypes
 import logging
-import os
-import sys
 from ctypes import byref, cast, memset, POINTER, sizeof
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,100 +15,67 @@ from typing import Optional
 import numpy as np
 
 from .acquisition_metadata import FrameMetadata
-from .paths import MVIMPORT_DIR as _MV_IMPORT_DIR
-
-if str(_MV_IMPORT_DIR) not in sys.path:
-    sys.path.insert(0, str(_MV_IMPORT_DIR))
-
-
-def _register_mvs_dll_search_path() -> None:
-    """Windows 上,把 MVS Runtime 目录注册到 DLL 搜索路径。
-    打包后(PyInstaller frozen)PATH 不一定能传过来,必须显式注册。
-    dev 模式下也跑一遍,确保多机器一致。"""
-    if sys.platform != "win32":
-        return
-    candidates: list[Path] = []
-    # 1. 标准位置(海康 MVS Runtime DLL 装在 Common Files 下)
-    candidates.append(Path(r"C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64"))
-    candidates.append(Path(r"C:\Program Files\Common Files\MVS\Runtime\Win64_x64"))
-    # 2. 环境变量(有些版本 MVS 安装会设)
-    env = os.environ.get("MVCAM_COMMON_RUNENV")
-    if env:
-        candidates.append(Path(env) / "Runtime" / "Win64_x64")
-        candidates.append(Path(env) / ".." / "Common Files" / "MVS" / "Runtime" / "Win64_x64")
-
-    for p in candidates:
-        try:
-            if p.exists() and (p / "MvCameraControl.dll").exists():
-                # Python 3.8+ 推荐的 DLL 注册方式
-                if hasattr(os, "add_dll_directory"):
-                    os.add_dll_directory(str(p))
-                # 同时加到 PATH,给 ctypes 兜底
-                os.environ["PATH"] = str(p) + os.pathsep + os.environ.get("PATH", "")
-                logging.getLogger(__name__).info("MVS Runtime DLL 路径已注册: %s", p)
-                return
-        except OSError:
-            continue
-    logging.getLogger(__name__).warning(
-        "未找到 MVS Runtime 目录。请确认安装 MVS 客户端,或手动把 DLL 路径加到 PATH。"
-    )
-
-
-_register_mvs_dll_search_path()
-
-from MvCameraControl_class import (  # type: ignore  # noqa: E402
-    MvCamera,
-    MV_CC_DEVICE_INFO,
-    MV_CC_DEVICE_INFO_LIST,
-    MV_FRAME_OUT,
-    MV_SAVE_IMAGE_TO_FILE_PARAM_EX,
-    MVCC_FLOATVALUE,
-    MVCC_INTVALUE_EX,
-    MVCC_ENUMVALUE,
-)
-from CameraParams_const import (  # type: ignore  # noqa: E402
-    MV_ACCESS_Exclusive,
-    MV_GIGE_DEVICE,
-    MV_USB_DEVICE,
-    MV_GENTL_GIGE_DEVICE,
-    MV_GENTL_CAMERALINK_DEVICE,
-    MV_GENTL_CXP_DEVICE,
-    MV_GENTL_XOF_DEVICE,
-)
-from CameraParams_header import MV_TRIGGER_MODE_OFF  # type: ignore  # noqa: E402
-from PixelType_header import (  # type: ignore  # noqa: E402
-    PixelType_Gvsp_BayerBG8,
-    PixelType_Gvsp_BayerRG8,
-    PixelType_Gvsp_BayerGB8,
-    PixelType_Gvsp_BayerGR8,
-    PixelType_Gvsp_Mono8,
-    PixelType_Gvsp_RGB8_Packed,
-    PixelType_Gvsp_BGR8_Packed,
-    PixelType_Gvsp_YUV422_Packed,
-    PixelType_Gvsp_YUV422_YUYV_Packed,
-)
-from CameraParams_header import (  # type: ignore  # noqa: E402
-    MV_Image_Png,
-    MV_Image_Jpeg,
-    MV_Image_Bmp,
-    MV_Image_Tif,
-)
+from .mvs_loader import installed_mvs
 
 log = logging.getLogger(__name__)
+_sdk_problem = ""
 
-_TLAYER_ALL = (
-    MV_GIGE_DEVICE | MV_USB_DEVICE | MV_GENTL_CAMERALINK_DEVICE
-    | MV_GENTL_CXP_DEVICE | MV_GENTL_XOF_DEVICE
-)
+try:
+    with installed_mvs():
+        from MvCameraControl_class import (  # type: ignore
+            MvCamera,
+            MV_CC_DEVICE_INFO,
+            MV_CC_DEVICE_INFO_LIST,
+            MV_FRAME_OUT,
+            MV_SAVE_IMAGE_TO_FILE_PARAM_EX,
+            MVCC_FLOATVALUE,
+            MVCC_INTVALUE_EX,
+            MVCC_ENUMVALUE,
+        )
+        from CameraParams_const import (  # type: ignore
+            MV_ACCESS_Exclusive,
+            MV_GIGE_DEVICE,
+            MV_USB_DEVICE,
+            MV_GENTL_GIGE_DEVICE,
+            MV_GENTL_CAMERALINK_DEVICE,
+            MV_GENTL_CXP_DEVICE,
+            MV_GENTL_XOF_DEVICE,
+        )
+        from CameraParams_header import MV_TRIGGER_MODE_OFF  # type: ignore
+        from PixelType_header import (  # type: ignore
+            PixelType_Gvsp_BayerBG8,
+            PixelType_Gvsp_BayerRG8,
+            PixelType_Gvsp_BayerGB8,
+            PixelType_Gvsp_BayerGR8,
+            PixelType_Gvsp_Mono8,
+            PixelType_Gvsp_RGB8_Packed,
+            PixelType_Gvsp_BGR8_Packed,
+            PixelType_Gvsp_YUV422_Packed,
+            PixelType_Gvsp_YUV422_YUYV_Packed,
+        )
+        from CameraParams_header import (  # type: ignore
+            MV_Image_Png,
+            MV_Image_Jpeg,
+            MV_Image_Bmp,
+            MV_Image_Tif,
+        )
 
-_IMG_TYPE_MAP = {
-    "png": MV_Image_Png,
-    "jpg": MV_Image_Jpeg,
-    "jpeg": MV_Image_Jpeg,
-    "bmp": MV_Image_Bmp,
-    "tif": MV_Image_Tif,
-    "tiff": MV_Image_Tif,
-}
+        _TLAYER_ALL = (
+            MV_GIGE_DEVICE | MV_USB_DEVICE | MV_GENTL_CAMERALINK_DEVICE
+            | MV_GENTL_CXP_DEVICE | MV_GENTL_XOF_DEVICE
+        )
+
+        _IMG_TYPE_MAP = {
+            "png": MV_Image_Png,
+            "jpg": MV_Image_Jpeg,
+            "jpeg": MV_Image_Jpeg,
+            "bmp": MV_Image_Bmp,
+            "tif": MV_Image_Tif,
+            "tiff": MV_Image_Tif,
+        }
+except (ImportError, OSError, AttributeError, ValueError, TypeError, SyntaxError, RuntimeError) as exc:
+    # 支持先注册设备，之后安装 MVS。禁止在缺少绑定时调用底层相机方法。
+    _sdk_problem = str(exc) or type(exc).__name__
 
 
 @dataclass
@@ -219,8 +184,15 @@ _sdk_initialized = False
 
 def init_sdk() -> None:
     global _sdk_initialized
+    if _sdk_problem:
+        raise CameraError(f"加载 MVS（{_sdk_problem}，详见安装说明）", 0x80000402)
     if not _sdk_initialized:
-        MvCamera.MV_CC_Initialize()
+        try:
+            rc = MvCamera.MV_CC_Initialize()
+        except (OSError, AttributeError, TypeError) as exc:
+            raise CameraError(f"初始化 MVS（{exc}）", 0x80000402) from exc
+        if rc:
+            raise CameraError("初始化 MVS", rc)
         _sdk_initialized = True
         log.info("MVS SDK initialized")
 

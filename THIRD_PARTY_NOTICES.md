@@ -10,12 +10,12 @@ Copyright (C) 2026 RGB Capture contributors.
 采用 **GNU General Public License version 3 only，SPDX：GPL-3.0-only**，全文见 [LICENSE](LICENSE)。
 软件按该许可“不提供担保”条款提供。贡献者仅许可自己有权许可的内容。
 
-这个授权不覆盖 `MvImport/` 中的海康原始文件、`models/` 中的第三方模型、
+这个授权不覆盖另行安装的海康原始文件、`models/` 中的第三方模型、
 `licenses/` 中复制的上游声明或任何第三方依赖；它们继续按各自条款授权。
 本项目没有授予海康 SDK 例外，也没有声称能替 PyQt 或其他第三方授予例外。
 此声明针对包含它的版本，不追溯更改旧标签或历史快照的许可。
 
-**当前完整软件尚不具备已确认的公开再分发条件。**
+**2.8 的源码快照和 Windows 分发包均排除海康 SDK，包括 Python 示例和原生运行库。**
 海康安装包协议限制分发和组合使用，尚未发现适用于 Python 绑定的许可例外；
 GPL 版 PyQt6 与专有 SDK 的组合分发也需要解决。
 完整证据见 [海康 SDK 核验](docs/licensing/HIKROBOT.md)。添加 GPL 文本不等于这些问题已获授权。
@@ -24,7 +24,7 @@ GPL 版 PyQt6 与专有 SDK 的组合分发也需要解决。
 
 | 组件及版本 | 来源 | 许可与说明 |
 | --- | --- | --- |
-| MvImport，开发 SDK 4.7.0.3 / MVS 5.0.0 | [海康机器人](https://www.hikrobotics.com/en/machinevision/service/download/?module=0) | 专有；7 个文件与安装包一致；公开再分发未获确认 |
+| MvImport，开发 SDK 4.7.0.3 / MVS 5.0.0 | [海康机器人](https://www.hikrobotics.com/en/machinevision/service/download/?module=0) | 外部专有组件，由用户自行安装。旧版本中的 7 个文件与安装包一致，公开再分发未获确认 |
 | MvCameraControl 原生运行库 | 用户另行安装的 MVS Runtime | 专有，按用户实际安装版本的协议；本项目未捆绑海康运行库安装程序 |
 | PyQt6 6.11.0 | [Riverbank](https://www.riverbankcomputing.com/software/pyqt/)、[源码分发](https://pypi.org/project/PyQt6/6.11.0/#files) | 本项目使用 PyPI 的 GPLv3 版本，没有商业许可证凭据；PyQt 不是 LGPL |
 | Qt 6.11.2（PyQt6-Qt6） | [Riverbank wheel](https://pypi.org/project/PyQt6-Qt6/6.11.2/#files)、[Qt 源码](https://download.qt.io/archive/qt/6.11/6.11.2/submodules/) | 所用 Qt 库采用开源 LGPLv3 路径；另有组件专属及第三方条款，不能将所有 Qt 模块一概视为 LGPL |
@@ -71,7 +71,7 @@ python scripts/collect_third_party_licenses.py --output build/license-check
 
 ## 再分发与对应源码
 
-如未来解决海康与 PyQt 的组合授权并向他人交付二进制，还需要按各许可条件提供
+向他人交付开源客户端二进制时，需要按各许可条件提供
 与二进制匹配的对应源码、修改、构建脚本和所需安装信息；只有许可证文本或一个可能
 失效的上游链接不足以自动满足这些义务。
 本项目版本可用 `build_info.json` 的 Git 提交定位，依赖版本以 installed 清单为准。

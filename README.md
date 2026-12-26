@@ -1,6 +1,10 @@
 # RGB Capture
 
-面向海康工业相机的 Windows 图像采集软件。应用使用 Python 3.12、PyQt6、OpenCV 和 PyInstaller，正式运行时需要安装海康 MVS Runtime。
+面向海康工业相机的 Windows 图像采集软件。应用使用 Python 3.12、PyQt6、OpenCV 和 PyInstaller，拍摄电脑需自行安装海康 MVS 开发套件、Python 示例、64 位运行库与相机驱动。未装相机组件时也能启动并申请设备授权。
+
+**[下载 Windows 64 位版](https://github.com/spicyfishPro/HK_camera_new/releases/tag/v2.8)** · [逐台安装与开拍说明](docs/INSTALL.txt)
+
+从 Release 下载带 windows-x86_64 的 ZIP，完整解压后运行 RGB_Capture.exe。海康组件仅从本机指定的安装路径加载。自定义路径、授权、照片备份和升级步骤见安装说明。
 
 ## 预览自动识别与按位置重拍（2.8）
 
@@ -26,8 +30,8 @@
 
 本项目原创代码采用 [GPL-3.0-only](LICENSE)。海康绑定、BRISQUE 模型和依赖保留各自
 授权，完整来源、许可及二进制交付说明见 [第三方声明](THIRD_PARTY_NOTICES.md)。
-**当前完整仓库及安装包尚不能据此直接公开分发**：已核实的海康协议限制 SDK 再分发，
-尚未取得 Python 绑定公开分发的书面许可；PyQt GPL 与专有 SDK 的组合授权也需解决。
+2.8 标签的源码快照与 Windows 包均不含海康 Python 绑定及 DLL。用户需另行安装官方 MVS。
+此版本的发布不授予 SDK 的再分发权，也不改变旧提交的授权状况。
 详见 [海康 SDK 授权核验](docs/licensing/HIKROBOT.md)。
 
 ## 自动测试
@@ -47,18 +51,18 @@ python -m unittest discover -s tests -v
 
 ## 构建与发布
 
-以下说明现有技术流程；对外发布前需先满足上述第三方授权与对应源码提供条件。
+构建时排除厂商 SDK，并在独立目录解压 ZIP，验证无相机环境下可以启动和退出。
 
-应用版本定义在 `core/build_info.py` 的 `APP_VERSION`。当前 2.8 为分支构建版本。版本标签与应用版本应一致。
+应用版本定义在 `core/build_info.py` 的 `APP_VERSION`。版本标签与应用版本应一致。
 
 `Build and release` 工作流会在 Windows Runner 上重新运行测试，随后使用 `build.spec` 生成 onedir 包，并发布以下 Release 附件：
 
 - `RGB_Capture-v<版本>-windows-x86_64.zip`
 - 对应的 `.sha256` 校验文件
 
-也可以在 Actions 页面手动运行该工作流进行构建。手动运行只上传短期 Artifact，不创建 Release；只有版本标签会发布 Release。
+也可以在 Actions 页面手动运行该工作流进行构建。手动运行只上传短期 Artifact，供测试后另行发布。已有 Release 不会被标签重建覆盖。
 
-解压 ZIP 后运行 `RGB_Capture.exe`。目标电脑必须预先安装与相机兼容的海康 MVS Runtime，确保可以找到 `MvCameraControl.dll`。
+解压 ZIP 后运行 `RGB_Capture.exe`。拍摄前按 [安装说明](docs/INSTALL.txt) 安装相机组件。
 
 安装包的 `_internal/licenses/` 包含许可原文和实际依赖版本清单，
 `_internal/THIRD_PARTY_NOTICES.md` 包含来源及适用范围。必要许可缺失时构建会失败。

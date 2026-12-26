@@ -7,9 +7,8 @@
 产物结构:
     J:\RGB_Capture\
     ├── RGB_Capture.exe
-    ├── _internal\          (Python 运行时 + 依赖 + models + MvImport)
-    │   ├── models\
-    │   └── MvImport\
+    ├── _internal\          (Python 运行时 + 依赖 + models，相机 SDK 由本机提供)
+    │   └── models\
     ├── logs\               (运行时自动生成)
     └── calibration\        (运行时自动生成)
 """
@@ -55,12 +54,9 @@ a = Analysis(
     ['main.py'],
     pathex=[
         str(project_root),
-        str(project_root / 'MvImport'),
     ],
     binaries=[],
     datas=[
-        # 海康 Python 绑定(import 不出来,要靠 datas 拷进去)
-        ('MvImport', 'MvImport'),
         # BRISQUE 模型文件
         ('models', 'models'),
         # 构建版本快照
@@ -71,13 +67,8 @@ a = Analysis(
         ('docs/licensing', 'docs/licensing'),
     ] + license_datas,
     hiddenimports=[
-        # 海康 SDK 内部模块,PyInstaller 静态扫描扫不到
-        'MvCameraControl_class',
-        'CameraParams_const',
-        'CameraParams_header',
-        'MvErrorDefine_const',
-        'MvISPErrorDefine_const',
-        'PixelType_header',
+        # 本机 MVS Python 示例用到的标准库。
+        'platform', 'copy', 'ctypes',
         # 挂牌 API：显式触发 PyInstaller 的 QtNetwork hook，
         # 一并收集 Qt6Network、networkinformation 与 TLS 插件。
         'PyQt6.QtNetwork',
@@ -88,6 +79,10 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
+        # 不随二进制分发厂商 SDK，也不从构建机的 Python 搜索路径意外收集。
+        'MvImport', 'MvCameraControl_class', 'CameraParams_const',
+        'CameraParams_header', 'MvErrorDefine_const', 'MvISPErrorDefine_const',
+        'PixelType_header',
         # 拒绝把无关大包打进来,节约体积
         'tkinter', 'matplotlib', 'scipy', 'pandas',
         'IPython', 'pytest', 'sphinx',

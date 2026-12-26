@@ -69,12 +69,15 @@ jobs:
           $exe = "dist/RGB_Capture/RGB_Capture.exe"
           $buildInfo = "dist/RGB_Capture/_internal/build_info.json"
           $model = "dist/RGB_Capture/_internal/models/brisque_model_live.yml"
-          $mvImport = "dist/RGB_Capture/_internal/MvImport/MvCameraControl_class.py"
+          if (Test-Path "dist/RGB_Capture/_internal/MvImport") {
+            throw "MVS SDK must be installed separately"
+          }
+          Get-Content docs/INSTALL.txt -Encoding utf8 | Set-Content dist/RGB_Capture/INSTALL.txt -Encoding utf8BOM
           $license = "dist/RGB_Capture/_internal/LICENSE"
           $notices = "dist/RGB_Capture/_internal/THIRD_PARTY_NOTICES.md"
           $licenseManifest = "dist/RGB_Capture/_internal/licenses/installed/manifest.json"
           $sdkNotice = "dist/RGB_Capture/_internal/docs/licensing/HIKROBOT.md"
-          foreach ($required in @($exe, $buildInfo, $model, $mvImport, $license, $notices, $licenseManifest, $sdkNotice)) {
+          foreach ($required in @($exe, $buildInfo, $model, "dist/RGB_Capture/INSTALL.txt", $license, $notices, $licenseManifest, $sdkNotice)) {
             if (-not (Test-Path $required -PathType Leaf)) {
               throw "Required build output is missing: $required"
             }
@@ -95,6 +98,29 @@ jobs:
             -Encoding ascii `
             -NoNewline
           "archive_name=$archiveName" >> $env:GITHUB_OUTPUT
+
+      - name: Check packaged Windows start and shutdown without a camera
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "RGB Capture smoke"
+          Expand-Archive -Path "release/${{ steps.package.outputs.archive_name }}" -DestinationPath $dest
+          $proc = Start-Process -FilePath (Join-Path $dest "RGB_Capture.exe") -WorkingDirectory $dest -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(60)
+            do {
+              Start-Sleep -Milliseconds 250
+              $proc.Refresh()
+              if ($proc.HasExited) { throw "Unexpected exit before main window: $($proc.ExitCode)" }
+              if ((Get-Date) -gt $deadline) { throw "Main window timed out: $($proc.MainWindowTitle)" }
+            } while ($proc.MainWindowTitle -notlike "RGB Capture *")
+            Write-Host "Opened $($proc.MainWindowTitle) without vendor SDK"
+            Start-Sleep -Seconds 2
+            if (-not $proc.CloseMainWindow() -or -not $proc.WaitForExit(15000) -or $proc.ExitCode -ne 0) {
+              throw "Application did not close cleanly"
+            }
+          } finally {
+            if (-not $proc.HasExited) { $proc.Kill() }
+          }
 
       - name: Upload build artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -128,6 +154,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # A manually published, verified artifact must not be replaced by a tag rebuild.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Existing release retained"
+            exit 0
+          fi
           gh release create "$GITHUB_REF_NAME" release/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "RGB Capture $GITHUB_REF_NAME" \

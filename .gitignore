@@ -19,6 +19,7 @@ logs/
 calibration/
 capture-progress/
 field-tags*.sqlite3*
+/MvImport/*.py
 
 # Editors and operating systems
 .DS_Store

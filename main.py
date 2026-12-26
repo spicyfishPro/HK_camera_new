@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 
@@ -16,14 +17,19 @@ if str(_ROOT) not in sys.path:
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from core.logger import setup_logging  # noqa: E402
-from core.camera import init_sdk, finalize_sdk  # noqa: E402
+from core.camera import CameraError, init_sdk, finalize_sdk  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
 from ui.style import DARK_QSS, build_dark_palette  # noqa: E402
 
 
 def main() -> int:
     setup_logging()
-    init_sdk()
+    camera_problem = ""
+    try:
+        init_sdk()
+    except CameraError as exc:
+        camera_problem = str(exc)
+        logging.getLogger(__name__).warning("相机暂不可用，仍可办理设备授权：%s", exc)
 
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
@@ -32,6 +38,10 @@ def main() -> int:
 
     win = MainWindow()
     win.show()
+    if camera_problem:
+        win._cancel_auto_connect()
+        win.set_right_status("未加载相机组件 · 请按安装说明安装 MVS 开发套件并重启，仍可办理设备授权")
+        win.statusBar().setToolTip(camera_problem)
     try:
         return app.exec()
     finally:

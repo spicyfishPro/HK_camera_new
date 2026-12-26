@@ -5,26 +5,78 @@ import importlib.util
 import sys
 import types
 import unittest
-from ctypes import pointer
+from contextlib import nullcontext
+from ctypes import POINTER, Structure, c_uint, c_ubyte, pointer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+# 在临时替换 SDK 模块前加载二进制依赖，避免恢复 sys.modules 时卸载 NumPy。
+from core import acquisition_metadata, mvs_loader  # noqa: F401
 
-def load_camera_wrapper():
+
+def load_camera_wrapper(missing=False):
+    """Tiny non-ABI test doubles, deliberately independent of all SDK files."""
+    class USB(Structure):
+        _fields_ = [(key, c_ubyte * 32) for key in ("chModelName", "chSerialNumber", "chManufacturerName")]
+
+    class Details(Structure):
+        _fields_ = [("stUsb3VInfo", USB)]
+
+    class Device(Structure):
+        _fields_ = [("nTLayerType", c_uint), ("SpecialInfo", Details)]
+
+    class Devices(Structure):
+        _fields_ = [("nDeviceNum", c_uint), ("pDeviceInfo", POINTER(Device) * 4)]
+
+    class IntValue(Structure):
+        _fields_ = [("nCurValue", c_uint)]
+
+    shim = types.ModuleType("MvCameraControl_class")
+    shim.MvCamera = Mock()
+    shim.MV_CC_DEVICE_INFO, shim.MV_CC_DEVICE_INFO_LIST = Device, Devices
+    shim.MVCC_INTVALUE_EX = IntValue
+    for name in ("MV_FRAME_OUT", "MV_SAVE_IMAGE_TO_FILE_PARAM_EX", "MVCC_FLOATVALUE", "MVCC_ENUMVALUE"):
+        setattr(shim, name, Mock())
+    for i, name in enumerate(("MV_ACCESS_Exclusive", "MV_GIGE_DEVICE", "MV_USB_DEVICE", "MV_GENTL_GIGE_DEVICE",
+                              "MV_GENTL_CAMERALINK_DEVICE", "MV_GENTL_CXP_DEVICE", "MV_GENTL_XOF_DEVICE",
+                              "MV_TRIGGER_MODE_OFF", "MV_Image_Png", "MV_Image_Jpeg", "MV_Image_Bmp", "MV_Image_Tif")):
+        setattr(shim, name, 1 << i)
+    for i, name in enumerate(("BayerBG8", "BayerRG8", "BayerGB8", "BayerGR8", "Mono8", "RGB8_Packed",
+                              "BGR8_Packed", "YUV422_Packed", "YUV422_YUYV_Packed")):
+        setattr(shim, "PixelType_Gvsp_" + name, i)
     root = Path(__file__).resolve().parents[1]
-    # SDK structure/constant modules are Python-only. Never import/load the native DLL.
-    with patch.object(sys, "path", [str(root / "MvImport"), *sys.path]):
-        import CameraParams_header as headers
-        shim = types.ModuleType("MvCameraControl_class")
-        for name in ("MV_CC_DEVICE_INFO", "MV_CC_DEVICE_INFO_LIST", "MV_FRAME_OUT",
-                     "MV_SAVE_IMAGE_TO_FILE_PARAM_EX", "MVCC_FLOATVALUE", "MVCC_INTVALUE_EX", "MVCC_ENUMVALUE"):
-            setattr(shim, name, getattr(headers, name))
-        shim.MvCamera = Mock()
-        spec = importlib.util.spec_from_file_location("core._connection_test_camera", root / "core" / "camera.py")
-        module = importlib.util.module_from_spec(spec)
-        with patch.dict(sys.modules, {spec.name: module, "MvCameraControl_class": shim}):
-            spec.loader.exec_module(module)
+    spec = importlib.util.spec_from_file_location("core._connection_test_camera", root / "core" / "camera.py")
+    module = importlib.util.module_from_spec(spec)
+    stubs = {name: shim for name in ("MvCameraControl_class", "CameraParams_header",
+                                      "CameraParams_const", "PixelType_header")}
+    with patch.dict(sys.modules, {spec.name: module, **stubs}), patch(
+            "core.mvs_loader.installed_mvs", return_value=nullcontext(),
+            side_effect=ImportError("missing test SDK") if missing else None):
+        spec.loader.exec_module(module)
     return module
+
+
+class CameraRuntimeTests(unittest.TestCase):
+    def test_missing_sdk_allows_non_camera_tasks_and_clean_shutdown(self):
+        module = load_camera_wrapper(missing=True)
+        camera = module.HikCamera()
+        self.assertFalse(camera.is_connected())
+        self.assertIsNone(camera.device)
+        with self.assertRaisesRegex(module.CameraError, "missing test SDK"):
+            camera.enumerate()
+        with self.assertRaisesRegex(module.CameraError, "missing test SDK"):
+            camera.connect(0)
+        camera.disconnect()
+        module.finalize_sdk()
+
+    def test_initialize_failure_is_not_a_ready_device(self):
+        module = load_camera_wrapper()
+        module.MvCamera.MV_CC_Initialize.return_value = 1234
+        with self.assertRaises(module.CameraError):
+            module.HikCamera.enumerate()
+        module.MvCamera.MV_CC_EnumDevices.assert_not_called()
+        module.finalize_sdk()
+        module.MvCamera.MV_CC_Finalize.assert_not_called()
 
 
 camera_module = load_camera_wrapper()
