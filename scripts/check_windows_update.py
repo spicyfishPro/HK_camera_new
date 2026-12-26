@@ -1,12 +1,14 @@
 """Windows CI 专用。用离线签过的正式 ZIP 测试真实更新器、重启与 DPAPI 持久性。"""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -37,6 +39,47 @@ def old_app(root: Path, work: Path):
     with zipfile.ZipFile(baseline) as z:
         z.extractall(root)
     assert json.loads((root / INFO).read_bytes())["app_version"] == old.version
+
+
+def close_and_verify(exe: Path) -> None:
+    """先取得原生进程句柄，再发出正常关闭请求，逐步检查结果和退出码。"""
+    from ctypes import wintypes as wt
+
+    script = r"""
+    $app = @(Get-Process -Name RGB_Capture | Where-Object { $_.Path -eq $env:TEST_CAPTURE })
+    if ($app.Count -ne 1 -or $app[0].MainWindowTitle -ne $env:TEST_TITLE) { throw 'Missing updated window' }
+    Write-Output "$($app[0].Id) $($app[0].MainWindowHandle.ToInt64())"
+    """
+    result = subprocess.check_output(
+        ["pwsh", "-NoProfile", "-Command", script], text=True, timeout=20,
+        env=dict(os.environ, TEST_CAPTURE=str(exe), TEST_TITLE="RGB Capture " + APP_VERSION))
+    pid, hwnd = map(int, result.strip().split())
+    assert pid and hwnd
+    print(f"Reopened RGB Capture {APP_VERSION}, pid={pid}, hwnd={hwnd}", flush=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+    kernel.OpenProcess.restype = wt.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+    kernel.WaitForSingleObject.restype = wt.DWORD
+    kernel.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+    kernel.CloseHandle.argtypes = [wt.HANDLE]
+    user.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    handle = kernel.OpenProcess(0x00101000, False, pid)  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not user.PostMessageW(hwnd, 0x0010, 0, 0):  # WM_CLOSE
+            raise ctypes.WinError(ctypes.get_last_error())
+        wait = kernel.WaitForSingleObject(handle, 20000)
+        assert wait == 0, f"Window close wait returned {wait}"
+        code = wt.DWORD()
+        if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        print(f"Window closed normally, verified exit code {code.value}", flush=True)
+        assert code.value == 0, f"Application exited with code {code.value:#x}"
+    finally:
+        kernel.CloseHandle(handle)
 
 
 def check():
@@ -82,17 +125,13 @@ def check():
     assert parent.wait(timeout=20) == 0
     assert updater.wait(timeout=150) == 0
     print("Signed update completed and new application acknowledged startup", flush=True)
-    # 只关闭本次隔离测试打开的程序。
-    script = r"""
-    $app = Get-Process -Name RGB_Capture | Where-Object { $_.Path -eq $env:TEST_CAPTURE }
-    if ($null -eq $app -or $app.MainWindowTitle -ne $env:TEST_TITLE) { throw 'Missing updated window' }
-    Write-Host "Reopened $($app.MainWindowTitle)"
-    if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(20000) -or $app.ExitCode -ne 0) {
-        throw 'Updated application did not close cleanly'
-    }
-    """
-    subprocess.run(["pwsh", "-NoProfile", "-Command", script], check=True, timeout=40,
-                   env=dict(os.environ, TEST_CAPTURE=str(root / EXE), TEST_TITLE="RGB Capture " + APP_VERSION))
+    # 给新窗口的定时清理留出时间，确认更新器退出后不会留下安装副本。
+    for _ in range(50):
+        if not stage.exists():
+            break
+        time.sleep(.2)
+    close_and_verify(root / EXE)
+    assert not stage.exists(), f"更新临时文件未清理 {list(stage.iterdir())}"
     assert installed_files(root) == installed_files(work / "signed")
     assert {path: file_hash(path) for path in tracked} == before
     assert Outbox(outbox.path).device_batch(device.device_id) == pending
