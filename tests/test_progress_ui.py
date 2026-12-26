@@ -65,6 +65,25 @@ class ProgressUiTests(unittest.TestCase):
         self.widget.spike_panel.workflow.reset()
         self.widget._on_workflow_state_changed(False)
 
+    def test_jpg_resume_does_not_change_png_default_for_next_row(self):
+        tab = self.widget
+        self.assertEqual(tab.cb_format.currentText(), "PNG")
+        tab.cb_format.setCurrentText("JPG")
+        self.qr(1, "群体甲", "A")
+        self.take()
+        self.assertEqual(len(list(tab._save_dir.glob("*.jpg"))), 1)
+        self.reset()
+        tab.cb_format.setCurrentText("PNG")
+        self.qr(1, "群体甲", "A")
+        self.assertEqual(tab.cb_format.currentText(), "JPG")
+        self.assertEqual(tab.spike_panel.workflow.saved_count, 1)
+        self.reset()
+        self.assertEqual(tab.cb_format.currentText(), "PNG")
+        self.qr(1, "群体甲", "B", entry=2)
+        self.take()
+        self.assertEqual(len(list(tab._save_dir.glob("*.png"))), 1)
+        self.assertEqual(len(list(tab._save_dir.glob("*.jpg"))), 1)
+
     def test_group_switch_and_same_material_other_row_starts_fresh(self):
         self.qr(1, '群体甲', 'RIL8')
         first = self.widget._save_dir

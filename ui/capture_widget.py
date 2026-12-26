@@ -394,6 +394,7 @@ class CaptureWidget(QWidget):
         self._stream: Optional[StreamWorker] = None
         self._save_dir: Optional[Path] = None
         self._devices: list[DeviceInfo] = []
+        self._connected_info: DeviceInfo | None = None
         self._rotation_deg: int = 180
         self._owner = uuid4().hex
         self._owns_pipeline = pipeline is None
@@ -405,6 +406,7 @@ class CaptureWidget(QWidget):
         self._lookup_pool = ThreadPoolExecutor(1, thread_name_prefix="capture-tag")
         self._lookup_future = None
         self._setting_format = False
+        self._preferred_format = "PNG"
         self._preparing_id = None
         self._closing = False
         self._capacity_timer = QTimer(self)
@@ -685,6 +687,7 @@ class CaptureWidget(QWidget):
         lay.addWidget(QLabel("文件格式:"), row, 0)
         self.cb_format = QComboBox()
         self.cb_format.addItems(["PNG", "JPG", "TIFF"])
+        self.cb_format.setCurrentText(self._preferred_format)
         lay.addWidget(self.cb_format, row, 1, 1, 2)
 
         row += 1
@@ -1228,6 +1231,7 @@ class CaptureWidget(QWidget):
                 raise
             self._err(str(e))
             return False
+        self._connected_info = info
         self._fill_device_info(info)
         self.reload_params_from_camera()
         # 默认增益强制为 0:
@@ -1276,9 +1280,36 @@ class CaptureWidget(QWidget):
                 self._err(str(e))
         self.view.clear_display()
         self._clear_metadata_camera_cache()
+        self._connected_info = None
         self._fill_device_info(None)
         self._update_button_states()
         self._status("相机已断开", side=True)
+
+    def move_camera_to(self, other) -> None:
+        """移交同一已打开的相机。调用者先等旧线程释放所有 SDK 图像缓冲。"""
+        if self._stream is not None or other._stream is not None or self._snap_in_flight:
+            raise RuntimeError("相机仍在取帧")
+        if not self.camera.is_connected() or other.camera.is_connected():
+            raise RuntimeError("相机状态已变化，请刷新设备")
+        info = self._connected_info or getattr(self.camera, "device", None)
+        self.camera, other.camera = other.camera, self.camera
+        self._connected_info, other._connected_info = None, info
+        other._devices = list(self._devices)
+        other.lst_devices.clear()
+        for dev in other._devices:
+            other.lst_devices.addItem(QListWidgetItem(dev.display))
+        selected = next((i for i, d in enumerate(other._devices)
+                         if d == info or (info and info.serial and d.serial == info.serial)), -1)
+        other.lst_devices.setCurrentRow(selected)
+        for tab in (self, other):
+            tab.view.clear_display()
+            tab._clear_metadata_camera_cache()
+            tab._update_button_states()
+        self._fill_device_info(None)
+        other._fill_device_info(info)
+        # 保持真实曝光、增益与白平衡，不重复运行首次连接的参数初始化。
+        other.reload_params_from_camera()
+        other._refresh_wb_preset_label()
 
     def _fill_device_info(self, info: Optional[DeviceInfo]) -> None:
         if info is None:
@@ -1895,11 +1926,7 @@ class CaptureWidget(QWidget):
         self._row_storage = storage
         self._save_root = self._save_root or self._save_dir
         self._save_dir = storage.folder
-        self._setting_format = True
-        try:
-            self.cb_format.setCurrentText(storage.extension.upper())
-        finally:
-            self._setting_format = False
+        self._display_format(storage.extension.upper())
         self.lbl_save_dir.setText(str(storage.folder))
         self.lbl_save_dir.setToolTip(str(storage.folder))
         if storage.notice:
@@ -1925,8 +1952,17 @@ class CaptureWidget(QWidget):
             except sqlite3.Error:
                 raise StorageError('无法写入本地统计队列，请检查磁盘空间和目录权限。') from None
 
+    def _display_format(self, name):
+        """旧材料沿用首次拍摄的格式，不能因此改变新材料的格式偏好。"""
+        self._setting_format = True
+        try:
+            self.cb_format.setCurrentText(name)
+        finally:
+            self._setting_format = False
+
     def _format_changed(self):
         if not self._setting_format:
+            self._preferred_format = self.cb_format.currentText()
             if self.auto.enabled and not self.tag_locked():
                 self.auto.invalidate()
             self._sync_gallery_context()
@@ -2556,6 +2592,8 @@ class CaptureWidget(QWidget):
         return not problem
 
     def _clear_tag_identity(self):
+        if self._row_storage is not None:
+            self._display_format(self._preferred_format)
         self._active_field_tag_code = None
         self._qr_info = None
         self._row_storage = None
@@ -2864,3 +2902,4 @@ class CaptureWidget(QWidget):
                 self.camera.disconnect()
         except Exception:
             log.exception("shutdown error")
+            return False

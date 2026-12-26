@@ -5,6 +5,15 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      signed_run:
+        description: "Verify a previously built artifact from this commit (run ID)"
+        type: string
+        required: false
+      signature:
+        description: "Public detached release signature in hex for the verification job"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -15,6 +24,7 @@ concurrency:
 
 jobs:
   build:
+    if: inputs.signed_run == ''
     name: Test and build Windows package
     runs-on: windows-latest
     timeout-minutes: 45
@@ -62,6 +72,11 @@ jobs:
             --distpath dist `
             --workpath build_tmp
 
+      - name: Build independent Windows updater
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --noupx --onefile --windowed --paths . --name RGB_Update --distpath dist/RGB_Capture/_internal --workpath build_tmp/updater --specpath build_tmp scripts/update_helper.py
+
       - name: Validate and package build
         id: package
         shell: pwsh
@@ -77,7 +92,7 @@ jobs:
           $notices = "dist/RGB_Capture/_internal/THIRD_PARTY_NOTICES.md"
           $licenseManifest = "dist/RGB_Capture/_internal/licenses/installed/manifest.json"
           $sdkNotice = "dist/RGB_Capture/_internal/docs/licensing/HIKROBOT.md"
-          foreach ($required in @($exe, $buildInfo, $model, "dist/RGB_Capture/INSTALL.txt", $license, $notices, $licenseManifest, $sdkNotice)) {
+          foreach ($required in @($exe, "dist/RGB_Capture/_internal/RGB_Update.exe", $buildInfo, $model, "dist/RGB_Capture/INSTALL.txt", $license, $notices, $licenseManifest, $sdkNotice)) {
             if (-not (Test-Path $required -PathType Leaf)) {
               throw "Required build output is missing: $required"
             }
@@ -87,16 +102,8 @@ jobs:
 
           $version = (python -c "from core.build_info import APP_VERSION; print(APP_VERSION)").Trim()
           $archiveName = "RGB_Capture-v$version-windows-x86_64.zip"
-          New-Item -ItemType Directory -Force release | Out-Null
-          Compress-Archive `
-            -Path "dist/RGB_Capture/*" `
-            -DestinationPath "release/$archiveName" `
-            -CompressionLevel Optimal
-          $hash = (Get-FileHash "release/$archiveName" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $archiveName" | Set-Content `
-            -Path "release/$archiveName.sha256" `
-            -Encoding ascii `
-            -NoNewline
+          python scripts/package_windows.py dist/RGB_Capture release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "archive_name=$archiveName" >> $env:GITHUB_OUTPUT
 
       - name: Check packaged Windows start and shutdown without a camera
@@ -130,8 +137,37 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  verify_upgrade:
+    name: Verify signed Windows in-place upgrade
+    if: inputs.signed_run != ''
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    env:
+      PYTHONUTF8: "1"
+      QT_QPA_PLATFORM: windows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: RGB_Capture-windows-x86_64
+          path: release
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.signed_run }}
+      - run: python -m pip install -r requirements.txt
+      - name: Verify signed upgrade from a 2.8 baseline and check preservation
+        env:
+          UPDATE_SIGNATURE: ${{ inputs.signature }}
+        run: python scripts/check_windows_update.py
+
   release:
-    name: Publish GitHub Release
+    name: Prepare GitHub Release draft
     if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
@@ -163,4 +199,5 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "RGB Capture $GITHUB_REF_NAME" \
             --generate-notes \
+            --draft \
             --verify-tag

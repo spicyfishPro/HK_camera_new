@@ -9,6 +9,8 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QMainWindow, QTabWidget, QLabel, QStatusBar
 
 from .capture_widget import CaptureWidget
+from .camera_handoff import CameraHandoff
+from .update_controller import UpdateController
 from .tag_source_bar import TagSourceBar
 from core.capture_pipeline import CapturePipeline
 from core.build_info import APP_VERSION
@@ -79,6 +81,8 @@ class MainWindow(QMainWindow):
         self._auto_stream_timer.timeout.connect(self._start_auto_stream)
         for tab in (self.wheat_tab, self.grain_tab):
             tab.device_control_requested.connect(self._cancel_auto_connect)
+        self.handoff = CameraHandoff(self)
+        self.updates = UpdateController(self)
 
     def _apply_tag_source(self):
         source = self.tag_source
@@ -225,7 +229,7 @@ class MainWindow(QMainWindow):
                 # 磁盘仍不可写时保留窗口和内存记录，不能让 Qt 回调异常退出。
                 pass
             return
-        if self.pipeline.pending_count:
+        if self.pipeline.pending_count or self.handoff.active:
             event.ignore()
             self.pipeline.begin_drain()
             for tab in (self.wheat_tab, self.grain_tab):
@@ -234,17 +238,22 @@ class MainWindow(QMainWindow):
             self._continue_close()
             return
         self._close_timer.stop()
+        clean_exit = False
         try:
-            self.wheat_tab.shutdown()
-            self.grain_tab.shutdown()
+            wheat = self.wheat_tab.shutdown()
+            grain = self.grain_tab.shutdown()
             self.pipeline.shutdown()
             self.reporter.close()
+            clean_exit = wheat is not False and grain is not False
         except Exception:
             log.exception("close shutdown error")
+        self.updates.stop(clean_exit)
         super().closeEvent(event)
 
     def _continue_close(self):
-        if not self.pipeline.pending_count:
+        if self.handoff.active:
+            self.set_right_status("关闭前等待相机完成取帧…")
+        elif not self.pipeline.pending_count:
             self.close()
         else:
             self.set_right_status(

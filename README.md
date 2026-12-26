@@ -2,9 +2,16 @@
 
 面向海康工业相机的 Windows 图像采集软件。应用使用 Python 3.12、PyQt6、OpenCV 和 PyInstaller，拍摄电脑需自行安装海康 MVS 开发套件、Python 示例、64 位运行库与相机驱动。未装相机组件时也能启动并申请设备授权。
 
-**[下载 Windows 64 位版](https://github.com/spicyfishPro/HK_camera_new/releases/tag/v2.8)** · [逐台安装与开拍说明](docs/INSTALL.txt)
+**[下载 Windows 64 位版](https://github.com/spicyfishPro/HK_camera_new/releases/tag/v2.9)** · [逐台安装与开拍说明](docs/INSTALL.txt)
 
 从 Release 下载带 windows-x86_64 的 ZIP，完整解压后运行 RGB_Capture.exe。海康组件仅从本机指定的安装路径加载。自定义路径、授权、照片备份和升级步骤见安装说明。
+
+## 2.9 现场使用
+
+- 两个页面的新材料默认保存 PNG。续拍时沿用该行首次拍摄的格式，下一份恢复用户选择。
+- 已连接的相机会跟着当前采集页走。切页会等待在途取帧结束，保留真实相机参数并恢复原先的预览状态。各页独立保留保存目录、校正和进度。二维码模式需要重新识别挂牌。
+- **从 2.8 升级需手动安装一次**。先关闭软件，备份原目录。只换入新版 RGB_Capture.exe、_internal 整个程序文件夹及 INSTALL.txt。保留原位置的其他文件和照片，继续使用原 Windows 账号。
+- 从 2.9 开始，右下角可检查更新。启动后及每 12 小时在后台检查 GitHub 正式版，可关闭自动检查。用户确认下载和安装，签名验证通过且采集空闲后，重启完成更新。
 
 ## 预览自动识别与按位置重拍（2.8）
 
@@ -17,7 +24,7 @@
 
 ## 设备授权和离线挂牌识别
 
-本版需要配套的种质资源管理平台。每台拍照电脑单独授权，默认 90 天。姓名只登记照片归属。管理员和学生的网站登录都在平台中进行，拍照端无需学生证件信息、验证码或个人密钥。
+本版需要配套的种质资源管理平台。每台拍照电脑单独授权，默认 90 天，上限 3650 天。姓名只登记照片归属。管理员和学生的网站登录都在平台中进行，拍照端无需学生证件信息、验证码或个人密钥。
 
 1. 首次使用时在「设备授权」导出申请。管理员在平台「拍照设备授权」核对申请、命名并签发。联网时点「获取或更新授权」。没有网络时，可核对并导入管理员提供的验签公钥及本机授权文件。
 2. 默认使用「联网查询」。需要离线时，提前把管理员导出的 `field-tags*.sqlite3` 放到 `RGB_Capture.exe` 旁边，选「本地库」。多份库请手动指定并核对导出时间。
@@ -30,7 +37,7 @@
 
 本项目原创代码采用 [GPL-3.0-only](LICENSE)。海康绑定、BRISQUE 模型和依赖保留各自
 授权，完整来源、许可及二进制交付说明见 [第三方声明](THIRD_PARTY_NOTICES.md)。
-2.8 标签的源码快照与 Windows 包均不含海康 Python 绑定及 DLL。用户需另行安装官方 MVS。
+2.9 标签的源码快照与 Windows 包均不含海康 Python 绑定及 DLL。用户需另行安装官方 MVS。
 此版本的发布不授予 SDK 的再分发权，也不改变旧提交的授权状况。
 详见 [海康 SDK 授权核验](docs/licensing/HIKROBOT.md)。
 
@@ -47,7 +54,7 @@ python -m unittest discover -s tests -v
 
 ## 2.5 逐田间行采集
 
-扫码和手输挂牌共用当前种植身份；照片按本次群体保存，以“当前成员号_行号_Rep_视角”命名。无群体材料受支持，CK不采集；同一材料不同田间行独立续拍和统计。升级时使用新的空照片根目录，保留旧队列和照片。详见 [采集说明](docs/capture-progress.md)。
+扫码和手输挂牌共用当前种植身份；照片按本次群体保存，以“当前成员号_行号_Rep_视角”命名。无群体材料受支持，CK不采集；同一材料不同田间行独立续拍和统计。从 2.5 以前的版本迁移时使用新的空照片根目录，保留旧队列和照片。详见 [采集说明](docs/capture-progress.md)。
 
 ## 构建与发布
 
@@ -55,12 +62,12 @@ python -m unittest discover -s tests -v
 
 应用版本定义在 `core/build_info.py` 的 `APP_VERSION`。版本标签与应用版本应一致。
 
-`Build and release` 工作流会在 Windows Runner 上重新运行测试，随后使用 `build.spec` 生成 onedir 包，并发布以下 Release 附件：
+`Build and release` 工作流会在 Windows Runner 上重新运行测试，随后使用 `build.spec` 生成 onedir 包，另打包独立更新器。正式发行版有以下附件
 
 - `RGB_Capture-v<版本>-windows-x86_64.zip`
-- 对应的 `.sha256` 校验文件
+- 对应的 `.zip.sha256` 校验文件与 `.zip.sig` 发行签名
 
-也可以在 Actions 页面手动运行该工作流进行构建。手动运行只上传短期 Artifact，供测试后另行发布。已有 Release 不会被标签重建覆盖。
+手动运行工作流会上传短期构建产物。标签构建只创建草稿，已有发行版不会被标签重建覆盖。在受信任的发行机器上完成[离线签名及更新验收](docs/software-updates.md)后发布。
 
 解压 ZIP 后运行 `RGB_Capture.exe`。拍摄前按 [安装说明](docs/INSTALL.txt) 安装相机组件。
 

@@ -1,0 +1,111 @@
+"""Windows CI 专用。用离线签过的正式 ZIP 测试真实更新器、重启与 DPAPI 持久性。"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+
+from capture_fixtures import tag_payload, write_tag_database
+from core.build_info import APP_VERSION
+from core.device_auth import DeviceClient, _encode
+from core.device_credentials import WindowsVault
+from core.progress_sync import DEVICE_PREFIX, Outbox
+from core.update_install import ARCHIVE, new_stage
+from core.update_package import (
+    EXE, HELPER, INFO, INTERNAL, MANIFEST, asset_name, file_hash, installed_files, verify_package,
+)
+from core.updates import Release
+from device_fixtures import LabDevice
+
+
+def old_app(root: Path, work: Path):
+    old = Release("2.8")
+    baseline = work / old.name
+    with urllib.request.urlopen(old.url, timeout=60) as src, baseline.open("xb") as dst:
+        shutil.copyfileobj(src, dst)
+    if file_hash(baseline) != "5c16b32073b99084ebf54b3a1d3f0a3694c80d131d1f19cbb534d1620c3d7bd1":
+        raise ValueError("基准发行包不匹配")
+    with zipfile.ZipFile(baseline) as z:
+        z.extractall(root)
+    assert json.loads((root / INFO).read_bytes())["app_version"] == old.version
+
+
+def check():
+    if os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true":
+        raise RuntimeError("只允许在临时 Windows CI 环境运行")
+    archive = Path(__file__).resolve().parents[1] / "release" / asset_name(APP_VERSION)
+    digest, signature = file_hash(archive), bytes.fromhex(os.environ["UPDATE_SIGNATURE"])
+    work = Path(tempfile.mkdtemp(prefix="upgrade-", dir=os.environ["RUNNER_TEMP"]))
+    root = work / "现场 RGB Capture"
+    os.environ["LOCALAPPDATA"] = str(work / "临时用户")
+    verify_package(archive, APP_VERSION, digest, signature, extract=work / "signed")
+    assert json.loads((work / "signed" / INFO).read_bytes())["git_commit"] == os.environ["GITHUB_SHA"]
+    old_app(root, work)
+    # 2.8 没有更新器。仅给隔离的基准目录补上 2.9 受信任的更新器和清单。
+    shutil.copyfile(work / "signed" / INTERNAL / HELPER, root / INTERNAL / HELPER)
+    (root / MANIFEST).write_text(json.dumps(installed_files(root)), encoding="utf-8")
+    vault = WindowsVault()
+    device = DeviceClient(vault)
+    request = json.loads(device.application())
+    credential = vault.path.read_bytes()
+    outbox = Outbox(root / "capture-progress" / "progress.sqlite3")
+    outbox.set("device_model", "CI device")
+    outbox.enqueue({"capture_id": "pending-test", "device_id": device.device_id},
+                   DEVICE_PREFIX + device.device_id)
+    pending = outbox.device_batch(device.device_id)
+    assert len(pending) == 1
+    database = write_tag_database(root / "field-tags-smoke.sqlite3", tag_payload())
+    tracked = [database]
+    for name in ("照片/中文样本.png", "calibration/flat.bin", "logs/capture_log.csv",
+                 "人工备份/旧图.tif", "capture-issuer.pub.example"):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(os.urandom(512))
+        tracked.append(path)
+    before = {path: file_hash(path) for path in tracked}
+    stage = new_stage(root)
+    shutil.copyfile(archive, stage / ARCHIVE)
+    shutil.copyfile(root / INTERNAL / HELPER, stage / HELPER)
+    parent = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(4)"])
+    updater = subprocess.Popen([str(stage / HELPER), str(parent.pid), APP_VERSION, digest,
+                                signature.hex()], cwd=stage,
+                               env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
+    assert parent.wait(timeout=20) == 0
+    assert updater.wait(timeout=150) == 0
+    print("Signed update completed and new application acknowledged startup", flush=True)
+    # 只关闭本次隔离测试打开的程序。
+    script = r"""
+    $app = Get-Process -Name RGB_Capture | Where-Object { $_.Path -eq $env:TEST_CAPTURE }
+    if ($null -eq $app -or $app.MainWindowTitle -ne $env:TEST_TITLE) { throw 'Missing updated window' }
+    Write-Host "Reopened $($app.MainWindowTitle)"
+    if (-not $app.CloseMainWindow() -or -not $app.WaitForExit(20000) -or $app.ExitCode -ne 0) {
+        throw 'Updated application did not close cleanly'
+    }
+    """
+    subprocess.run(["pwsh", "-NoProfile", "-Command", script], check=True, timeout=40,
+                   env=dict(os.environ, TEST_CAPTURE=str(root / EXE), TEST_TITLE="RGB Capture " + APP_VERSION))
+    assert installed_files(root) == installed_files(work / "signed")
+    assert {path: file_hash(path) for path in tracked} == before
+    assert Outbox(outbox.path).device_batch(device.device_id) == pending
+    assert vault.path.read_bytes() == credential
+    # 原密钥可以继续领取并验证测试签发的授权。软件启动时无已登记身份，不请求生产授权接口。
+    issued = LabDevice()
+    data = dict(issued.grant["data"], device_id=request["data"]["device_id"],
+                public_key=request["data"]["public_key"])
+    restored = DeviceClient(WindowsVault())
+    restored.install({"data": data, "signature": issued.issuer.sign(_encode(data)).hex()}, issued.public)
+    assert restored.check() == device.device_id
+    print("Program manifest, photos, tags, calibration, logs, pending queue, DPAPI and offline grant OK")
+
+
+if __name__ == "__main__":
+    check()
