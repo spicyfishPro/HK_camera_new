@@ -9,6 +9,7 @@ from uuid import UUID
 
 import cv2
 import numpy as np
+import zxingcpp
 
 
 FIELD_TAG_API_URL = (
@@ -164,34 +165,74 @@ def _scaled_for_detection(
     return resized, scale
 
 
+def _extra_finders(image: np.ndarray, corners: np.ndarray) -> bool:
+    """拒绝解码器未返回的破损第二张牌。检查已读码之外的成对嵌套定位方块。
+
+    只用于阻止拍摄，不以定位图案推断挂牌身份。阈值容许低分辨率锯齿和轻微透视。
+    """
+    scaled, factor = _scaled_for_detection(image, 1024)
+    gray = cv2.cvtColor(scaled, cv2.COLOR_BGR2GRAY) if scaled.ndim == 3 else scaled
+    _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    cv2.fillConvexPoly(mask, np.rint(corners * factor).astype(np.int32), 0)
+    contours, tree = cv2.findContours(mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+    if tree is None:
+        return False
+    children = tree[0, :, 2]
+    outer = np.flatnonzero(children >= 0)
+    centers = []
+    for idx in outer[children[children[outer]] >= 0]:
+        middle = children[idx]
+        inner = children[middle]
+        x, y, w, h = cv2.boundingRect(contours[idx])
+        if min(w, h) < 9 or not 0.65 < w / h < 1.55:
+            continue
+        area = cv2.contourArea(contours[idx])
+        if (area < w * h * 0.38 or not 0.28 < cv2.contourArea(contours[middle]) / area < 0.82
+                or not 0.055 < cv2.contourArea(contours[inner]) / area < 0.32):
+            continue
+        cx, cy, size = x + w / 2, y + h / 2, max(w, h)
+        ix, iy, iw, ih = cv2.boundingRect(contours[inner])
+        if max(abs(cx - ix - iw / 2), abs(cy - iy - ih / 2)) > 0.16 * size:
+            continue
+        for px, py, other in centers:
+            if 0.56 < other / size < 1.8 and 1.25 * size < np.hypot(cx - px, cy - py) < 8 * size:
+                return True
+        centers.append((cx, cy, size))
+    return False
+
+
 def detect_field_tag_qr(
     bgr: np.ndarray, max_side: int = QR_DETECT_MAX_SIDE
 ) -> FieldTagDetection:
-    """从预览帧识别恰好一个挂牌二维码。
-
-    OpenCV 在不同版本中对没有二维码时可能返回 ``None``、空元组或空数组，
-    这里统一转换为面向用户的错误。
-    """
+    """扫描整个画面。相同文本的两张牌、损坏的候选码也算多码。"""
     image, scale = _scaled_for_detection(bgr, max_side)
-    detector = cv2.QRCodeDetector()
+    # 在 OpenCV 里对缩略图转一次灰度，定位图案核验与解码共享，保留整幅视野。
+    if image.ndim == 3:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     try:
-        ok, decoded_info, points, _ = detector.detectAndDecodeMulti(image)
-    except cv2.error as exc:
+        symbols = zxingcpp.read_barcodes(image, formats=zxingcpp.BarcodeFormat.QRCode,
+                                         return_errors=True)
+    except (RuntimeError, TypeError, ValueError) as exc:
         raise FieldTagError("二维码识别失败") from exc
-
-    point_array = None if points is None else np.asarray(points, dtype=np.float32)
-    count = 0 if point_array is None or point_array.size == 0 else len(point_array)
-    if count > 1:
+    if len(symbols) > 1:
         raise FieldTagError("画面中检测到多个二维码，请只保留一个挂牌二维码")
-    if count == 0:
+    if not symbols:
         raise FieldTagError("画面中未找到二维码")
-    if not ok or not decoded_info or not str(decoded_info[0]).strip():
+    symbol = symbols[0]
+    if not symbol.valid or not symbol.bytes.strip():
         raise FieldTagError("检测到二维码，但无法解码")
-
-    code = normalize_field_tag_code(decoded_info[0])
-    quadrilateral = point_array[0].reshape(-1, 2)
+    try:
+        code = normalize_field_tag_code(symbol.bytes.decode("ascii"))
+    except UnicodeDecodeError:
+        raise FieldTagError("二维码内容不是有效的挂牌编号") from None
+    p = symbol.position
+    quadrilateral = np.array([(corner.x, corner.y) for corner in
+                              (p.top_left, p.top_right, p.bottom_right, p.bottom_left)],
+                             dtype=np.float32)
     if quadrilateral.shape != (4, 2) or not np.isfinite(quadrilateral).all():
         raise FieldTagError("二维码区域坐标无效")
+    if _extra_finders(image, quadrilateral):
+        raise FieldTagError("疑似多个二维码或第二张挂牌被遮挡，请只保留一张")
     if scale != 1.0:
         quadrilateral = quadrilateral / scale
     return FieldTagDetection(code=code, points=quadrilateral.astype(np.float32))

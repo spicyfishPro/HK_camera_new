@@ -19,6 +19,7 @@ PACKAGES = {
     "PyQt6-Qt6": "runtime",
     "PyQt6-sip": "runtime",
     "opencv-contrib-python": "runtime",
+    "zxing-cpp": "runtime",
     "numpy": "runtime",
     "tifffile": "runtime",
     "cryptography": "runtime",

@@ -34,6 +34,7 @@ GPL 版 PyQt6 与专有 SDK 的组合分发也需要解决。
 | NumPy 2.4.4 | [NumPy](https://github.com/numpy/numpy/tree/v2.4.4)、[分发包](https://pypi.org/project/numpy/2.4.4/#files) | BSD-3-Clause 为主，附带代码还涉及 0BSD、MIT、Zlib、CC0 等；以所用 wheel 的完整许可树为准 |
 | tifffile 2026.7.14 | [上游](https://github.com/cgohlke/tifffile)、[分发包](https://pypi.org/project/tifffile/2026.7.14/#files) | BSD-3-Clause |
 | CPython 3.12 | [Python](https://www.python.org/downloads/)、[源码](https://github.com/python/cpython/tree/3.12) | PSF 及历史许可、随附第三方许可；实际补丁版本见构建清单 |
+| zxing-cpp 3.0.0 | [ZXing-C++](https://github.com/zxing-cpp/zxing-cpp)、[Python 包](https://pypi.org/project/zxing-cpp/3.0.0/) | Apache-2.0。随包收集该版本的 LICENSE，用于预览识别和快门核对 |
 | cryptography 48.0.1 | Python 包 `cryptography` | 设备签名和验签。随包收集其全部许可文件 |
 | cffi 2.1.1、pycparser 3.12 | Python 包 `cffi`、`pycparser` | 随包收集对应版本的许可文件 |
 | PyInstaller 6.20.0 | [上游](https://github.com/pyinstaller/pyinstaller/tree/v6.20.0)、[许可说明](https://pyinstaller.org/en/stable/license.html) | GPL-2.0-or-later，附 bootloader/loader/runtime hook 例外；例外不改变打包应用自身及其依赖的授权 |

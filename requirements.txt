@@ -5,6 +5,8 @@ PyQt6-Qt6==6.11.2
 PyQt6-sip==13.13.0
 # BRISQUE 需要 contrib 的 cv2.quality；不要同时安装 opencv-python。
 opencv-contrib-python==4.13.0.92
+# 多码与未解码候选也要拦截，预览和快门使用同一个离线解码器。
+zxing-cpp==3.0.0
 numpy==2.4.4
 # 该版本要求 Python >= 3.12；Windows 打包环境需保持一致
 tifffile==2026.7.14

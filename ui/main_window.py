@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import QMainWindow, QTabWidget, QLabel, QStatusBar
 from .capture_widget import CaptureWidget
 from .tag_source_bar import TagSourceBar
 from core.capture_pipeline import CapturePipeline
+from core.build_info import APP_VERSION
 from core.camera import CameraError
 from core.paths import ROOT_USER
 from core.progress_sync import SyncService
@@ -23,7 +24,7 @@ class MainWindow(QMainWindow):
     capture_event = pyqtSignal(object)
     def __init__(self, *, reporter=None):
         super().__init__()
-        self.setWindowTitle("RGB Capture")
+        self.setWindowTitle(f"RGB Capture {APP_VERSION}")
         # 自适应屏幕:取可用区域的 90%(上限 1600×900),不超过屏幕,居中。
         # 控制栏已包进滚动区,矮屏也能完整访问所有控件。
         self.setMinimumSize(1000, 600)
@@ -92,7 +93,7 @@ class MainWindow(QMainWindow):
                                source.photographer.currentData(), source.error)
 
     def _refresh_tag_lock(self):
-        busy = any(tab._qr_request_pending or tab.spike_panel.workflow.active
+        busy = any(tab.tag_locked()
                    for tab in (self.wheat_tab, self.grain_tab))
         self.tag_source.setEnabled(not busy)
         self.tag_source.setToolTip("请完成或重置当前采集后再切换挂牌库和拍摄人" if busy else "")

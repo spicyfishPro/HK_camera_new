@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import sqlite3
 import sys
@@ -40,10 +41,8 @@ from core.camera import HikCamera, CameraError, DeviceInfo
 from core.capture_pipeline import CapturePipeline, CaptureJob, CaptureEvent
 from core.correction import FlatFieldCorrection
 from core.field_tag_lookup import (
-    FieldTagDetection,
     FieldTagError,
     build_field_tag_api_url,
-    detect_field_tag_qr,
     normalize_field_tag_code,
     parse_field_tag_response,
 )
@@ -52,6 +51,8 @@ from core.device_auth import DeviceError, number as person_number
 from core.field_tag_lookup import parse_field_tag_data
 from core.paths import CALIB_DIR as _CALIB_DIR, LOGS_DIR as _LOG_DIR, CAPTURE_LOG as _CAPTURE_LOG
 from core.quality import BRISQUEScorer, DEFAULT_THRESHOLD
+from .auto_capture import AutoCapture
+from .capture_status import CaptureStatus
 from .spike_panel import SpikePanel, WHEAT_SIDES, GRAIN_SIDES
 from .stream_worker import StreamWorker
 from .photo_gallery import PhotoGallery
@@ -364,7 +365,6 @@ class CaptureWidget(QWidget):
 
     # 抓拍后台线程 → 主线程的通讯信号(Qt 自动 QueuedConnection)
     # 挂牌二维码后台线程 → 主线程
-    _qr_detection_done = pyqtSignal(int, object)       # request_id, FieldTagDetection
     _qr_detection_failed = pyqtSignal(int, str)        # request_id, safe_message
     # 两个页签之间仅在内存中同步，不接入任何持久化配置。
     bearer_key_changed = pyqtSignal(str)
@@ -401,6 +401,10 @@ class CaptureWidget(QWidget):
                                                    primary_saved=reporter.record if reporter else None)
         self._pipeline_event.connect(self._on_pipeline_event)
         self._capture_attempts = {}
+        self._outstanding = set()
+        self._lookup_pool = ThreadPoolExecutor(1, thread_name_prefix="capture-tag")
+        self._lookup_future = None
+        self._setting_format = False
         self._preparing_id = None
         self._closing = False
         self._capacity_timer = QTimer(self)
@@ -449,13 +453,13 @@ class CaptureWidget(QWidget):
         self._brisque_threshold: float = DEFAULT_THRESHOLD
         self._brisque_history: deque[float] = deque(maxlen=_BRISQUE_HISTORY_LEN)
 
-        # 麦穗工作流面板 — 只在 wheat 模式存在;grain 永远为 None
+        # 两页共用采集工作流，籽粒无正侧面。
         self.spike_panel: Optional[SpikePanel] = None
 
         self._build_ui()
+        self.auto = AutoCapture(self)
         self._bind_signals()
         self._device_tag_done.connect(self._start_resolved_tag)
-        self._qr_detection_done.connect(self._on_qr_detection_done)
         self._qr_detection_failed.connect(self._on_qr_detection_failed)
         self.view.display_cleared.connect(self._on_preview_cleared)
         # 启动时尝试加载持久化的白场参考
@@ -474,6 +478,8 @@ class CaptureWidget(QWidget):
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
+        self.banner = CaptureStatus(self)
+        outer.addWidget(self.banner)
         self._capture_splitter = QSplitter(Qt.Orientation.Vertical)
         outer.addWidget(self._capture_splitter)
         top = QWidget()
@@ -563,7 +569,7 @@ class CaptureWidget(QWidget):
         self._capture_splitter.setStretchFactor(1, 0)
         self._capture_splitter.setSizes([610, 190])
         self.le_prefix.editingFinished.connect(self._sync_gallery_context)
-        self.cb_format.currentTextChanged.connect(lambda _: self._sync_gallery_context())
+        self.cb_format.currentTextChanged.connect(self._format_changed)
 
     @staticmethod
     def _wrap_scroll(inner: QWidget) -> QScrollArea:
@@ -999,6 +1005,7 @@ class CaptureWidget(QWidget):
             lambda checked: self._set_prefix_source("qr") if checked else None
         )
         self.le_bearer_key.textChanged.connect(self.bearer_key_changed.emit)
+        self.le_bearer_key.textChanged.connect(self._key_changed)
 
         # BRISQUE 阈值
         self.sp_brisque_threshold.valueChanged.connect(self._on_brisque_threshold_changed)
@@ -1047,10 +1054,7 @@ class CaptureWidget(QWidget):
             lambda: self._safe_set_int("Sharpness", self.sp_sharpness.value())
         )
 
-        # 空格抓拍快捷键(在文本输入控件上时让出,防止打字误触发)
-        sc_snap = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
-        sc_snap.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        sc_snap.activated.connect(self._snap_via_shortcut)
+        # 空格由 AutoCapture 的按键过滤器处理，长按与弹窗不能重复触发。
         # Esc 释放任何输入控件的焦点(让 editingFinished 触发)
         sc_esc = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         sc_esc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -1058,14 +1062,24 @@ class CaptureWidget(QWidget):
 
     # ============================== 品种名来源 ==============================
 
+    def _pending(self):
+        # 工作线程移除任务后，主线程可能还没收到最后一个 saved 事件。
+        return bool(self._outstanding or self.pipeline.owner_pending(self._owner))
+
+    def tag_locked(self):
+        return (self._pending() or self.spike_panel.locked or
+                (not self.auto.enabled and (self.spike_panel.workflow.active or self._qr_request_pending)))
+
     def set_registration(self, person):
-        if not self.spike_panel.workflow.active:
+        if not self.tag_locked() and person != self._person:
             self._person = dict(person) if person else None
+            self.auto.invalidate()
 
     def set_tag_source(self, offline, database, photographer_id, error=""):
-        """主窗口在两个页签都空闲时统一更新查询方式。"""
-        if self.spike_panel.workflow.active:
+        """换库、换人、切联网方式均让已发出的预查失效。"""
+        if self.tag_locked():
             return
+        self.auto.invalidate()
         self._offline = offline
         self._tag_db = database
         self._offline_photographer_id = photographer_id
@@ -1085,9 +1099,13 @@ class CaptureWidget(QWidget):
         self._sync_gallery_context()
         self._refresh_sync_status()
 
+    def _key_changed(self):
+        if self.auto.enabled and not self.tag_locked():
+            self.auto.invalidate()
+
     def set_bearer_key(self, value: str) -> None:
         """由另一个页签同步 Bearer 密钥；阻断信号以避免回发循环。"""
-        if self.spike_panel is not None and self.spike_panel.workflow.active:
+        if self.tag_locked():
             self._deferred_bearer_key = value
             return
         if value == self.le_bearer_key.text():
@@ -1100,22 +1118,25 @@ class CaptureWidget(QWidget):
             self.le_bearer_key.setText(value)
         finally:
             self.le_bearer_key.blockSignals(blocked)
+        self._key_changed()
 
     def _set_prefix_source(self, source: Literal["manual", "qr"]) -> None:
         if source not in ("manual", "qr"):
             return
-        changed = source != self._prefix_source
-        self._prefix_source = source
-        if changed:
-            self._clear_tag_identity()
-            self.view.clear_qr_outline()
-            self._invalidate_qr_request()
+        if source != self._prefix_source:
+            if self.tag_locked():
+                return
+            self.auto.invalidate(release=True)
+            self._prefix_source = source
+            self._status("", side=True)
+            self.spike_panel.set_automatic(source == "qr")
+            self.auto.render()
+            self.view.setFocus()
         self._update_prefix_source_controls()
 
     def _update_prefix_source_controls(self) -> None:
-        active = self.spike_panel is not None and self.spike_panel.workflow.active
-        locked = active or self._qr_request_pending
-        qr_mode = self._prefix_source == "qr"
+        locked = self.tag_locked()
+        qr_mode = self.auto.enabled
         self.btn_prefix_manual.setEnabled(not locked)
         self.btn_prefix_qr.setEnabled(not locked)
         self.le_prefix.setEnabled(not locked and not qr_mode)
@@ -1140,6 +1161,9 @@ class CaptureWidget(QWidget):
         """让检测线程/网络回调失效，并取消当前网络请求。"""
         self._qr_request_id += 1
         self._qr_request_code = None
+        if self._lookup_future is not None:
+            self._lookup_future.cancel()
+            self._lookup_future = None
         reply = self._qr_reply
         self._qr_reply = None
         self._set_qr_request_pending(False)
@@ -1152,7 +1176,12 @@ class CaptureWidget(QWidget):
 
     def _on_preview_cleared(self) -> None:
         self._latest_preview_bgr = None
-        self._invalidate_qr_request()
+        self.auto.invalidate()
+
+    def hideEvent(self, event):
+        if hasattr(self, "auto") and not self._shutting_down:
+            self.auto.invalidate()
+        super().hideEvent(event)
 
     # ============================== 设备 ==============================
 
@@ -1294,6 +1323,8 @@ class CaptureWidget(QWidget):
             return
         s = self._stream
         self._stream = None
+        if not self._shutting_down:
+            self._on_preview_cleared()
         s.stop()
         s.wait(2000)
         # 断开所有信号 + 交还 Qt 删除 — 否则 parent=self 会让旧 QThread
@@ -1319,22 +1350,33 @@ class CaptureWidget(QWidget):
         sender = self.sender()
         stream = sender if isinstance(sender, StreamWorker) else self._stream
         try:
-            self._show_preview_frame(self._apply_rotation(bgr))
+            if stream is self._stream and stream is not None:
+                self._show_preview_frame(self._apply_rotation(bgr), getattr(stream, "display_timestamp", None))
         finally:
             if stream is not None:
                 stream.display_consumed()
 
-    def _show_preview_frame(self, bgr: np.ndarray) -> None:
+    def _show_preview_frame(self, bgr: np.ndarray, stamp=None) -> None:
         """缓存与画面实际一致的已旋转预览帧。"""
         self._latest_preview_bgr = bgr
         self.view.set_bgr(bgr)
+        self.auto.offer(bgr, time.monotonic() if stamp is None else stamp)
 
     def _on_stream_error(self, msg: str) -> None:
+        if self.sender() is not None and self.sender() is not self._stream:
+            return
+        self._on_preview_cleared()
         log.error("stream error: %s", msg)
         self._status(f"取流异常: {msg}")
         self._err(msg)
 
     def _on_stream_finished(self) -> None:
+        if self.sender() is not None and self.sender() is not self._stream:
+            return
+        if self._stream is not None:
+            self._stream.deleteLater()
+            self._stream = None
+        self._on_preview_cleared()
         self.btn_stream.setText("连续采集")
         self._update_button_states(streaming=False)
 
@@ -1351,7 +1393,8 @@ class CaptureWidget(QWidget):
             # 已经在采集 → 直接用最新帧刷新显示即可
             bgr = self._stream.latest_bgr
             if bgr is not None:
-                self._show_preview_frame(self._apply_rotation(bgr))
+                self._latest_preview_bgr = self._apply_rotation(bgr)
+                self.view.set_bgr(self._latest_preview_bgr)
             return
         try:
             self.camera.start_grabbing()
@@ -1361,7 +1404,8 @@ class CaptureWidget(QWidget):
                 return
             bgr, raw = result
             try:
-                self._show_preview_frame(self._apply_rotation(bgr))
+                self._latest_preview_bgr = self._apply_rotation(bgr)
+                self.view.set_bgr(self._latest_preview_bgr)
             finally:
                 self.camera.free_frame(raw)
         except CameraError as e:
@@ -1371,15 +1415,6 @@ class CaptureWidget(QWidget):
                 self.camera.stop_grabbing()
             except CameraError:
                 pass
-
-    def _snap_via_shortcut(self) -> None:
-        """空格触发的抓拍 — 文本输入控件持有焦点时让出,允许输入空格。"""
-        focused = QApplication.focusWidget()
-        if isinstance(focused, (QLineEdit, QAbstractSpinBox)):
-            # 把空格直接送回输入控件
-            focused.insert(" ") if isinstance(focused, QLineEdit) else None
-            return
-        self.snap()
 
     def _estimated_capture_bytes(self) -> int:
         snapshot = self._stream.latest_frame if self._stream else None
@@ -1398,15 +1433,16 @@ class CaptureWidget(QWidget):
     def _refresh_capture_capacity(self) -> None:
         if self._shutting_down:
             return
+        self.auto.tick()
         can_take = self.pipeline.can_accept(self._estimated_capture_bytes())
         panel = self.spike_panel
         wf = panel.workflow if panel else None
         has_step = bool(wf and wf.active and self._qr_info and self._active_field_tag_code and wf.current_step() is not None)
         self.btn_snap.setEnabled(self.camera.is_connected() and not self._snap_in_flight
-                                 and not self._closing and can_take and has_step)
+                                 and not self._closing and can_take and has_step and self.auto.allowed())
         self.btn_snap.setText("抓拍" if can_take else "保存失败，请重试" if self.pipeline.has_failures
                              else "后台保存中，请稍候")
-        pending = self.pipeline.owner_pending(self._owner) > 0
+        pending = self._pending()
         if panel:
             panel.set_capture_busy(pending)
             current = wf.current_step() if wf.active else None
@@ -1417,12 +1453,19 @@ class CaptureWidget(QWidget):
         if self._stream:
             self._stream.set_saving(self.pipeline.pending_count > 0)
         # 固定一轮的保存位置和格式，防止断点续拍检查与在途任务不一致。
-        self.btn_choose_dir.setEnabled(not pending and not (wf and wf.active))
-        self.cb_format.setEnabled(not pending and not (wf and wf.active))
+        self.btn_choose_dir.setEnabled(not self.tag_locked())
+        self.cb_format.setEnabled(not self.tag_locked())
 
     def snap(self) -> None:
-        if self._device and not self._check_tag_source():
+        if not self.auto.allowed() or QApplication.activeModalWidget() is not None:
             return
+        if self._device or self.auto.enabled:
+            problem = self._source_problem()
+            if problem:
+                if self.auto.enabled:
+                    self.auto.reject(self._active_field_tag_code, problem)
+                self.view.show_warning(problem, 6000)
+                return
         click_t0 = time.perf_counter()
         if self._snap_in_flight or self._closing or self._shutting_down:
             return
@@ -1448,6 +1491,12 @@ class CaptureWidget(QWidget):
             return
         if self._save_dir is None and not self._prompt_save_dir():
             return
+        if self.auto.enabled and self._report_context is None:
+            try:
+                self._make_reporting_context(self._qr_info)
+            except (ValueError, OSError) as exc:
+                self.auto.reject(self._active_field_tag_code, str(exc))
+                return
         self._snap_in_flight = True
         self.btn_snap.setEnabled(False)
         try:
@@ -1458,7 +1507,7 @@ class CaptureWidget(QWidget):
             ext = self.cb_format.currentText().lower()
             if active:
                 path = self._save_dir / wf.filename_for_current(ext)
-                overwrite = step.status.value == 'failed' or step.overwrite_allowed
+                overwrite = step.selected_retake
             else:
                 serial = naming.next_serial(self._save_dir, prefix)
                 reserved = self.pipeline.reserved_paths()
@@ -1489,12 +1538,15 @@ class CaptureWidget(QWidget):
             job = CaptureJob(metadata,self._owner,session,attempt,path,raw_path,
                              get_frame,correction,self.brisque if self._brisque_ok else None,
                              self._brisque_threshold,self._estimated_capture_bytes(),overwrite,
-                             submitted_at=click_t0, reporting=dict(self._report_context) if self._report_context else None)
+                             submitted_at=click_t0, reporting=dict(self._report_context) if self._report_context else None,
+                             **self.auto.shutter_options(step))
             self._sync_gallery_context()
             if not self.pipeline.submit(job):
                 raise RuntimeError("保存队列已满或文件名已被占用，请稍候再拍")
             self._capture_attempts[attempt_key] = attempt
             self._preparing_id = job.id
+            self._outstanding.add(job.id)
+            self.auto.submitted()
             if active:
                 wf.bind_capture(job.id)
             self._refresh_capture_capacity()
@@ -1510,10 +1562,12 @@ class CaptureWidget(QWidget):
         if event.owner != self._owner:
             self._refresh_capture_capacity()
             return
+        if event.state in ('saved', 'capture_failed'):
+            self._outstanding.discard(event.id)
         self.gallery.update_event(event)
         panel = self.spike_panel
         if panel:
-            panel.set_capture_busy(self.pipeline.owner_pending(self._owner) > 0)
+            panel.set_capture_busy(self._pending())
         if event.state in ('quality', 'capture_failed'):
             if event.id == self._preparing_id:
                 self._snap_in_flight = False
@@ -1533,7 +1587,8 @@ class CaptureWidget(QWidget):
                 panel.capture_result(event.session,event.id,passed=event.passed,score=event.score)
             ready_text = ("可拍下一张" if self.pipeline.can_accept(self._estimated_capture_bytes())
                           else "质量通过，后台保存中请稍候") if event.passed else "请重拍当前视角"
-            self._status(f"{ready_text}；后台待保存 {self.pipeline.pending_count} 张", side=True)
+            if not self.auto.enabled:
+                self._status(f"{ready_text}；后台待保存 {self.pipeline.pending_count} 张", side=True)
         elif event.state == 'saved':
             if event.metadata.workflow_active and panel:
                 panel.capture_result(event.session,event.id,saved=True)
@@ -1550,8 +1605,15 @@ class CaptureWidget(QWidget):
             self.view.show_warning(f"{event.path.stem} 保存失败：{event.message}；请在照片带重试", 5000)
         elif event.state == 'capture_failed':
             if event.metadata.workflow_active and panel:
-                panel.capture_result(event.session,event.id,passed=False)
-            self.view.show_warning(f"抓拍失败：{event.message}，请重拍", 5000)
+                panel.workflow.cancel_capture(event.session, event.id)
+                panel.request_refresh()
+            if event.score is not None:
+                self._brisque_history.append(event.score)
+                self.lbl_brisque_last.setText(f"{event.path.stem}: {event.score:.2f}  [不合格]")
+                self.lbl_brisque_last.setStyleSheet('color: #ef5350')
+                self._on_brisque_threshold_changed(self._brisque_threshold)
+            self.view.show_warning(f"未保存 · {event.message}，请重拍", 5000)
+        self.auto.finished(event)
         self._refresh_capture_capacity()
 
         if event.state == 'quality' and event.submitted_at:
@@ -1826,9 +1888,24 @@ class CaptureWidget(QWidget):
             raise StorageError('请先选择保存目录')
         storage = prepare_row_storage(root, info=info, mode=self.mode,
                                       extension=self.cb_format.currentText())
+        self._use_storage(storage)
+        self._make_reporting_context(info)
+
+    def _use_storage(self, storage):
         self._row_storage = storage
-        self._save_root, self._save_dir = root, storage.folder
-        self.cb_format.setCurrentText(storage.extension.upper())
+        self._save_root = self._save_root or self._save_dir
+        self._save_dir = storage.folder
+        self._setting_format = True
+        try:
+            self.cb_format.setCurrentText(storage.extension.upper())
+        finally:
+            self._setting_format = False
+        self.lbl_save_dir.setText(str(storage.folder))
+        self.lbl_save_dir.setToolTip(str(storage.folder))
+        if storage.notice:
+            self.view.show_warning(storage.notice, 10000)
+
+    def _make_reporting_context(self, info):
         person = {}
         if self.reporter:
             if self._device:
@@ -1847,16 +1924,22 @@ class CaptureWidget(QWidget):
                 self.reporter.outbox.set('scope_' + self.mode, {'year': info.year, 'location': info.location})
             except sqlite3.Error:
                 raise StorageError('无法写入本地统计队列，请检查磁盘空间和目录权限。') from None
-        self.lbl_save_dir.setText(str(storage.folder))
-        self.lbl_save_dir.setToolTip(str(storage.folder))
-        if storage.notice:
-            self.view.show_warning(storage.notice, 10000)
-        self._sync_gallery_context()
 
-    # ============================== 路径 ==============================
+    def _format_changed(self):
+        if not self._setting_format:
+            if self.auto.enabled and not self.tag_locked():
+                self.auto.invalidate()
+            self._sync_gallery_context()
 
     def choose_save_dir(self) -> None:
+        if self.tag_locked():
+            return
+        if self.auto.enabled:
+            self.auto.invalidate()
         self._prompt_save_dir()
+        if self.auto.enabled:
+            self.auto.invalidate()
+        self.view.setFocus()
 
     def _prompt_save_dir(self) -> bool:
         start = str(self._save_root or self._save_dir or '')
@@ -1877,6 +1960,8 @@ class CaptureWidget(QWidget):
 
     def _on_rotation_changed(self, _idx: int) -> None:
         self._rotation_deg = int(self.cb_rotate.currentData() or 0)
+        if hasattr(self, "auto") and self.auto.enabled:
+            self.auto.invalidate()
 
     def _apply_rotation(self, bgr: np.ndarray) -> np.ndarray:
         return self._rotate_static(bgr, self._rotation_deg)
@@ -2245,7 +2330,8 @@ class CaptureWidget(QWidget):
         self.btn_stream.setEnabled(connected)
         self.btn_single.setEnabled(connected)
         self.btn_snap.setEnabled(connected and not self._snap_in_flight
-                                 and not self._closing and self.pipeline.can_accept())
+                                 and not self._closing and self.pipeline.can_accept() and self.auto.allowed()
+                                 and self.spike_panel.workflow.current_step() is not None)
         self.btn_reload_params.setEnabled(connected)
 
     def _status(self, msg: str, *, side: bool = False) -> None:
@@ -2434,39 +2520,40 @@ class CaptureWidget(QWidget):
             return
         if self._prefix_source == "manual":
             self._start_from_manual_tag()
-        else:
-            self._start_from_field_tag_qr()
 
-    def _check_tag_source(self):
+    def _source_problem(self):
         if self._device:
             try:
                 self._device.check()
             except DeviceError as exc:
-                self.view.show_warning(str(exc), 6000)
-                return False
+                return str(exc)
             if self._offline and not self._tag_db:
-                self.view.show_warning(self._tag_db_error or "请先选择本地挂牌库", 6000)
-                return False
+                return self._tag_db_error or "请先选择本地挂牌库"
             if not self._person or (self._qr_info and self._qr_info.photographer != self._person):
-                self.view.show_warning("请在右上角输入完整姓名并登记拍摄人", 6000)
-                return False
-            return True
-        if self._offline:
+                return "请在右上角输入完整姓名并登记拍摄人"
+        elif self._offline:
             if self._tag_db is None:
-                self.view.show_warning(self._tag_db_error or "请先选择离线挂牌库", 6000)
-                return False
+                return self._tag_db_error or "请先选择离线挂牌库"
             if self._offline_photographer_id is None:
-                self.view.show_warning("请在右上角选择自己的拍摄账号", 5000)
-                return False
-            return True
-        bearer = self.le_bearer_key.text()
-        if not bearer:
-            self.view.show_warning("请先输入 Bearer 密钥", 5000)
-            return False
-        if not bearer.isascii() or bearer != bearer.strip() or any(ord(c) < 33 or ord(c) == 127 for c in bearer):
-            self.view.show_warning("Bearer 密钥格式无效", 5000)
-            return False
-        return True
+                return "请在右上角选择自己的拍摄账号"
+        else:
+            bearer = self.le_bearer_key.text()
+            if not bearer:
+                return "请先输入 Bearer 密钥"
+            if not bearer.isascii() or bearer != bearer.strip() or any(ord(c) < 33 or ord(c) == 127 for c in bearer):
+                return "Bearer 密钥格式无效"
+        if self._offline:
+            try:
+                self._tag_db.check_current()
+            except FieldTagError as exc:
+                return str(exc)
+        return ""
+
+    def _check_tag_source(self):
+        problem = self._source_problem()
+        if problem:
+            self.view.show_warning(problem, 6000)
+        return not problem
 
     def _clear_tag_identity(self):
         self._active_field_tag_code = None
@@ -2506,104 +2593,47 @@ class CaptureWidget(QWidget):
         self._set_qr_request_pending(True)
         self._lookup_field_tag(self._qr_request_id, code)
 
-    def _start_from_field_tag_qr(self) -> None:
-        """以当前预览帧启动一次不可重入的挂牌识别请求。"""
-        if self._qr_request_pending or self._shutting_down:
-            return
-        self._clear_tag_identity()
-        self._qr_request_code = None
-        if not self._check_tag_source():
-            return
-        frame = self._latest_preview_bgr
-        if frame is None or frame.size == 0:
-            self.view.show_warning("当前没有可用于识别的预览画面", 5000)
-            return
-
-        self.view.clear_qr_outline()
-        self._qr_request_id += 1
-        request_id = self._qr_request_id
-        self._set_qr_request_pending(True)
-        # 后台线程只读取这份快照，避免实时取流更新同一引用。
-        frame_snapshot = frame.copy()
-
-        def worker() -> None:
-            try:
-                result = detect_field_tag_qr(frame_snapshot)
-            except FieldTagError as exc:
-                if not self._shutting_down:
-                    self._qr_detection_failed.emit(request_id, str(exc))
-            except Exception:
-                log.exception("[%s] 二维码识别发生未预期错误", self.mode)
-                if not self._shutting_down:
-                    self._qr_detection_failed.emit(request_id, "二维码识别失败")
-            else:
-                if not self._shutting_down:
-                    self._qr_detection_done.emit(request_id, result)
-
-        threading.Thread(
-            target=worker,
-            daemon=True,
-            name=f"field-tag-qr-{self.mode}-{request_id}",
-        ).start()
-
     def _on_qr_detection_failed(self, request_id: int, message: str) -> None:
-        if request_id != self._qr_request_id or not self._qr_request_pending:
+        if request_id != self._qr_request_id or not self._qr_request_pending or self._shutting_down:
             return
         self._set_qr_request_pending(False)
-        if self._offline:
-            self.lbl_planting_info.setText(message)
-        self.view.show_warning(message, 5000)
-
-    def _on_qr_detection_done(
-        self, request_id: int, result: FieldTagDetection
-    ) -> None:
-        if request_id != self._qr_request_id or not self._qr_request_pending:
-            return
-        if self._prefix_source != "qr" or self._shutting_down:
-            self._invalidate_qr_request()
-            return
-        self._qr_request_code = result.code
-        self.view.show_qr_outline(result.points, 5000)
-        self._lookup_field_tag(request_id, result.code)
+        if self.auto.enabled:
+            self.auto.reject(self._qr_request_code, message)
+        else:
+            self._clear_tag_identity()
+            self.view.show_warning(message, 5000)
 
     def _lookup_field_tag(self, request_id: int, code: str) -> None:
         if request_id != self._qr_request_id or not self._qr_request_pending or self._shutting_down:
             return
-        if self._device:
-            person = self._person
-            if self._offline:
-                try:
-                    info = self._tag_db.device_lookup(code, person)
-                except FieldTagError as exc:
-                    self._on_qr_detection_failed(request_id, str(exc))
-                else:
-                    self._start_resolved_tag(request_id, info)
-            else:
-                def lookup():
-                    try:
-                        info = parse_field_tag_data(self._device.tag(code, person))
-                    except (DeviceError, FieldTagError) as exc:
-                        if not self._shutting_down:
-                            self._qr_detection_failed.emit(request_id, str(exc))
-                    except Exception:
-                        if not self._shutting_down:
-                            self._qr_detection_failed.emit(request_id, "联网查码失败，请检查网络和授权")
-                    else:
-                        if not self._shutting_down:
-                            self._device_tag_done.emit(request_id, info)
-                threading.Thread(target=lookup, daemon=True, name="capture-tag").start()
-            return
-        if not self._offline:
+        device, person, db = self._device, self._person, self._tag_db
+        offline, uid = self._offline, self._offline_photographer_id
+        if not offline and not device:
             self._request_field_tag_api(request_id, code)
             return
-        try:
-            if not self._tag_db or self._offline_photographer_id is None:
-                raise FieldTagError("请先选择离线挂牌库和拍摄人")
-            info = self._tag_db.lookup(code, self._offline_photographer_id)
-        except FieldTagError as exc:
-            self._on_qr_detection_failed(request_id, str(exc))
-            return
-        self._start_resolved_tag(request_id, info)
+
+        def lookup():
+            try:
+                if offline:
+                    info = db.device_lookup(code, person) if device else db.lookup(code, uid)
+                else:
+                    info = parse_field_tag_data(device.tag(code, person))
+            except (DeviceError, FieldTagError) as exc:
+                if not self._shutting_down:
+                    self._qr_detection_failed.emit(request_id, str(exc))
+            except Exception:
+                if not self._shutting_down:
+                    self._qr_detection_failed.emit(request_id, "查码失败，请检查本地库、网络和授权")
+            else:
+                if not self._shutting_down:
+                    self._device_tag_done.emit(request_id, info)
+
+        if offline and not self.auto.enabled:
+            lookup()  # 沿用手输模式同步读本地库的行为
+        else:
+            self._qr_timeout_request_id = request_id
+            self._qr_timeout_timer.start(10_000)
+            self._lookup_future = self._lookup_pool.submit(lookup)
 
     def _request_field_tag_api(self, request_id: int, code: str) -> None:
         """发送固定端点请求；Bearer 不进入状态栏、异常文本或日志。"""
@@ -2630,19 +2660,15 @@ class CaptureWidget(QWidget):
             request_id is None
             or request_id != self._qr_request_id
             or not self._qr_request_pending
-            or reply is None
         ):
             return
-        self._qr_reply = None
-        # 先让随后到达的 finished 回调过期，再安全中止请求。
-        self._qr_request_id += 1
-        self._set_qr_request_pending(False)
-        try:
-            reply.abort()
-        except RuntimeError:
-            pass
-        reply.deleteLater()
-        self.view.show_warning("挂牌服务请求超时（10 秒）", 5000)
+        code = self._qr_request_code
+        self._invalidate_qr_request()
+        message = "挂牌服务请求超时（10 秒）"
+        if self.auto.enabled:
+            self.auto.reject(code, message)
+        else:
+            self.view.show_warning(message, 5000)
 
     @staticmethod
     def _field_tag_http_error(status: int) -> str:
@@ -2681,19 +2707,10 @@ class CaptureWidget(QWidget):
         payload = bytes(reply.readAll())
         reply.deleteLater()
 
-        if status != 200:
-            self._set_qr_request_pending(False)
-            if status:
-                message = self._field_tag_http_error(status)
-            else:
-                message = self._field_tag_network_error(network_error)
-            self.view.show_warning(message, 5000)
-            return
-        if network_error != QNetworkReply.NetworkError.NoError:
-            self._set_qr_request_pending(False)
-            self.view.show_warning(
-                self._field_tag_network_error(network_error), 5000
-            )
+        if status != 200 or network_error != QNetworkReply.NetworkError.NoError:
+            message = (self._field_tag_http_error(status) if status and status != 200
+                       else self._field_tag_network_error(network_error))
+            self._on_qr_detection_failed(request_id, message)
             return
 
         try:
@@ -2723,6 +2740,23 @@ class CaptureWidget(QWidget):
         if info.source_reference.get("kind") == "external" and self.mode != "grain":
             self._on_qr_detection_failed(request_id, "外部材料只采集籽粒，请切换到「籽粒采集」")
             return
+        if self.auto.enabled:
+            self._set_qr_request_pending(False)
+            self.auto.resolved(info)
+            return
+        self._show_identity(info)
+        ok, reason = self._spike_precheck()
+        if not ok:
+            self._clear_tag_identity()
+            self._set_qr_request_pending(False)
+            self.view.show_warning(reason, 8000)
+            return
+        started = self.spike_panel.start_with_prefix(self._row_storage.prefix, checked=True)
+        if not started:
+            self._clear_tag_identity()
+        self._set_qr_request_pending(False)
+
+    def _show_identity(self, info):
         self._qr_info = info
         self._active_field_tag_code = info.code
         if self.reporter and not self._offline and not self._device:
@@ -2739,16 +2773,6 @@ class CaptureWidget(QWidget):
             attribution + f"{info.year} · {info.location} · {population}\n"
             f"当前编号 {info.accession_no} · {name}\n"
             f"第 {info.row_no} 行 · 挂牌 {info.code}" + (f" · 田间重复 {replicate}" if replicate else ''))
-        ok, reason = self._spike_precheck()
-        if not ok:
-            self._clear_tag_identity()
-            self._set_qr_request_pending(False)
-            self.view.show_warning(reason, 8000)
-            return
-        started = self.spike_panel.start_with_prefix(self._row_storage.prefix)
-        if not started:
-            self._clear_tag_identity()
-        self._set_qr_request_pending(False)
 
     def _spike_precheck(self) -> tuple[bool, str]:
         """工作流开始前置检查:保存文件夹必须已设(续拍检测和抓拍都依赖它)。
@@ -2780,6 +2804,11 @@ class CaptureWidget(QWidget):
     def _on_workflow_state_changed(self, active: bool) -> None:
         """工作流启用/禁用时,锁定/解锁普通的文件名设置控件。"""
         if not active:
+            self.spike_panel.locked = False
+            self.auto.originals.clear()
+            if self.auto.enabled:
+                self.auto.invalidate(release=True)
+            self.auto.render()
             self._clear_tag_identity()
             if self._deferred_bearer_key is not None:
                 value, self._deferred_bearer_key = self._deferred_bearer_key, None
@@ -2787,6 +2816,7 @@ class CaptureWidget(QWidget):
         self._update_prefix_source_controls()
         if active:
             self._sync_gallery_context()
+            self.gallery.mark_complete(self.spike_panel.workflow.is_complete())
         if self.sp_repeat is not None:
             self.sp_repeat.setEnabled(not active)
         if self.cb_side is not None:
@@ -2795,7 +2825,8 @@ class CaptureWidget(QWidget):
     def _on_workflow_completed(self) -> None:
         """全部 PASSED 后由 SpikePanel 发出 — 这里只做提示。"""
         self.gallery.mark_complete()
-        self._status("✓ 当前田间行本轮采集已保存，1.5s 后看板自动重置", side=True)
+        if not self.auto.enabled:
+            self._status("✓ 本行采集已保存，1.5 秒后自动重置", side=True)
 
     def _clear_prefix_after_workflow(self) -> None:
         """整轮工作流完成自动重置时清空品种前缀,防止下一品种忘改覆盖照片。"""
@@ -2816,6 +2847,8 @@ class CaptureWidget(QWidget):
         if self.pipeline.owner_pending(self._owner):
             return False
         self._shutting_down = True
+        self.auto.shutdown()
+        self._lookup_pool.shutdown(wait=False, cancel_futures=True)
         self._capacity_timer.stop()
         self._sync_status_timer.stop()
         self.gallery.shutdown()

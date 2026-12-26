@@ -19,7 +19,7 @@ def verify_bundle(bundle):
     manifest = json.loads((installed / "manifest.json").read_text(encoding="utf-8"))
     expected = {
         "PyQt6", "PyQt6-Qt6", "PyQt6-sip", "opencv-contrib-python",
-        "numpy", "tifffile", "cryptography", "cffi", "pycparser", "pyinstaller", "pyinstaller-hooks-contrib", "CPython",
+        "zxing-cpp", "numpy", "tifffile", "cryptography", "cffi", "pycparser", "pyinstaller", "pyinstaller-hooks-contrib", "CPython",
     }
     if {p["name"] for p in manifest["packages"]} != expected:
         raise RuntimeError("License manifest does not cover the expected distributions")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -17,14 +18,6 @@ from core.field_tag_lookup import (
 )
 
 
-class _Detector:
-    def __init__(self, result):
-        self.result = result
-
-    def detectAndDecodeMulti(self, _image):
-        return self.result
-
-
 class FieldTagDetectionTests(unittest.TestCase):
     def setUp(self):
         self.image = np.zeros((300, 400, 3), dtype=np.uint8)
@@ -34,10 +27,13 @@ class FieldTagDetectionTests(unittest.TestCase):
         )
 
     def _detect(self, result, image=None, max_side=2048):
-        with patch(
-            "core.field_tag_lookup.cv2.QRCodeDetector",
-            return_value=_Detector(result),
-        ):
+        ok, values, corners, _ = result
+        symbols = []
+        for value, points in zip(values, corners if corners is not None else ()):
+            fields = ("top_left", "top_right", "bottom_right", "bottom_left")
+            pos = {key: SimpleNamespace(x=x, y=y) for key, (x, y) in zip(fields, points)}
+            symbols.append(SimpleNamespace(valid=ok, bytes=value.encode(), position=SimpleNamespace(**pos)))
+        with patch("core.field_tag_lookup.zxingcpp.read_barcodes", return_value=symbols):
             return detect_field_tag_qr(
                 self.image if image is None else image,
                 max_side=max_side,
@@ -64,6 +60,19 @@ class FieldTagDetectionTests(unittest.TestCase):
         points = np.concatenate([self.points, self.points + 100], axis=0)
         with self.assertRaisesRegex(FieldTagError, "多个二维码"):
             self._detect((True, ("P1", "P2"), points, ()))
+
+    def test_undecodable_and_multiple_real_codes_including_same_and_damaged(self):
+        from qr_frames import card
+        for codes in (("P1", "P2"), ("P1", "P1")):
+            image = card(*codes, width=1920, height=1080)
+            for limit in (1024, 1536, 2048):
+                with self.assertRaisesRegex(FieldTagError, "多个二维码"):
+                    detect_field_tag_qr(image, max_side=limit)
+        image[490:620, 1386:1543] = 240
+        with self.assertRaisesRegex(FieldTagError, "多个二维码"):
+            detect_field_tag_qr(image)
+        with self.assertRaisesRegex(FieldTagError, "无法解码"):
+            self._detect((False, ("",), self.points, ()))
 
     def test_downscaled_points_map_back_to_preview_coordinates(self):
         large = np.zeros((2000, 4000, 3), dtype=np.uint8)

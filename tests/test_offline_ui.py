@@ -49,6 +49,7 @@ class OfflineUiTests(unittest.TestCase):
 
     def tearDown(self):
         pump(lambda: self.window.pipeline.pending_count == 0)
+        self.tab._stream = None
         self.window.close()
         self.app.processEvents()
         self.tmp.cleanup()
@@ -147,22 +148,18 @@ class OfflineUiTests(unittest.TestCase):
         self.offline()
         tab = self.tab
         tab.btn_prefix_qr.click()
-        qr = cv2.QRCodeEncoder_create().encode("P1")
-        image = cv2.resize(qr, (500, 500), interpolation=cv2.INTER_NEAREST)
-        tab._latest_preview_bgr = cv2.cvtColor(np.pad(image, 120, constant_values=255), cv2.COLOR_GRAY2BGR)
-        tab._on_workflow_start_requested()
-        self.assertTrue(pump(lambda: not tab._qr_request_pending))
-        self.assertTrue(tab.spike_panel.workflow.active, tab.view.show_warning.call_args)
+        from qr_frames import card, feed
+        self.window.show()
+        self.window._cancel_auto_connect()
+        self.app.processEvents()
+        feed(tab, card("P1"))
+        self.assertTrue(pump(lambda: tab.spike_panel.workflow.active), tab.view.show_warning.call_args)
         self.assertEqual(tab._active_field_tag_code, "P1")
-        tab.camera.is_connected = lambda: True
-        tab.camera.device = None
-        tab._get_current_frame_snapshot_for_snap = lambda: FrameSnapshot(
-            np.zeros((8, 12, 3), np.uint8), sample_frame()
-        )
+        self.assertFalse(tab._save_root.exists())
         folder = tab._save_dir
         tab.snap()
         tab._err.assert_not_called()
-        self.assertTrue(pump(lambda: self.window.pipeline.pending_count == 0))
+        self.assertTrue(pump(lambda: not tab._pending()))
         path = folder / "RIL8_行001_Rep1_front.png"
         _, types, blocks = cv2.imdecodeWithMetadata(np.fromfile(str(path), np.uint8))
         block = blocks[list(types).index(cv2.IMAGE_METADATA_XMP)]

@@ -5,7 +5,7 @@ import hashlib
 import json
 import re
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -43,11 +43,14 @@ def read_binding(folder: Path):
         raise StorageError('目录归属记录损坏，请选择其他目录。') from None
 
 
-def bind(folder: Path, context: dict) -> Path:
+def bind(folder: Path, context: dict, *, reserve=True) -> Path:
     context = {'version': 2, **context}
     if folder.is_symlink():
         raise StorageError('保存目录不能是符号链接，请选择实际目录。')
-    folder.mkdir(parents=True, exist_ok=True)
+    if reserve:
+        folder.mkdir(parents=True, exist_ok=True)
+    elif not folder.exists():
+        return folder
     existing = read_binding(folder)
     if existing is not None:
         if existing != context:
@@ -55,6 +58,8 @@ def bind(folder: Path, context: dict) -> Path:
         return folder
     if any(p.name not in ('.DS_Store', 'Thumbs.db', 'desktop.ini') for p in folder.iterdir()):
         raise StorageError('没有归属记录的非空目录不能启用统计，请选择新的空目录。')
+    if not reserve:
+        return folder
     try:
         with (folder / MARKER).open('x', encoding='utf-8') as stream:
             json.dump(context, stream, ensure_ascii=False, sort_keys=True)
@@ -64,29 +69,30 @@ def bind(folder: Path, context: dict) -> Path:
     return folder
 
 
-def resolve_directory(root: Path, *, info, mode: str) -> Path:
+def resolve_directory(root: Path, *, info, mode: str, reserve=True) -> Path:
     if info.is_ck:
         raise StorageError('CK 不需要采集照片。')
     if mode not in ('wheat', 'grain'):
         raise StorageError('采集类型无效。')
     scope = {'planting_plan_id': info.planting_plan_id, 'year': info.year, 'location': info.location}
     population, photographer = info.planting_population, info.photographer
-    bind(root, {**scope, 'kind': 'planting-root'})
+    bind(root, {**scope, 'kind': 'planting-root'}, reserve=reserve)
     child_context = {'version': 2, **scope, 'kind': 'planting-group', 'mode': mode,
                      'population_id': population['id'] if population else None,
                      'photographer_id': photographer['id']}
-    for child in root.iterdir():
+    children = list(root.iterdir()) if root.is_dir() else []
+    for child in children:
         if child.is_dir() and not child.is_symlink() and read_binding(child) == child_context:
             return child
     name = '_'.join((safe_segment(population['name'] if population else '无群体'),
                      '麦穗' if mode == 'wheat' else '籽粒', safe_segment(photographer['display_name'])))
     folder = root / name
-    if any(p.name.casefold() == name.casefold() for p in root.iterdir()):
+    if any(p.name.casefold() == name.casefold() for p in children):
         digest = hashlib.sha256(json.dumps(child_context, sort_keys=True).encode()).hexdigest()[:10]
         folder = root / (name + '_' + digest)
     if len(str(folder).encode('utf-16-le')) // 2 > 200:
         raise StorageError('群体目录路径过长，请选择更短的保存根目录。')
-    return bind(folder, {k: v for k, v in child_context.items() if k != 'version'})
+    return bind(folder, {k: v for k, v in child_context.items() if k != 'version'}, reserve=reserve)
 
 
 @contextmanager
@@ -121,12 +127,12 @@ class RowStorage:
     notice: str = ''
 
 
-def prepare_row_storage(root: Path, *, info, mode: str, extension: str) -> RowStorage:
-    """Reserve a human-readable prefix for exactly one verified planting row."""
+def prepare_row_storage(root: Path, *, info, mode: str, extension: str, reserve=True) -> RowStorage:
+    """预览只读推算路径。首张通过核验后再加锁预留，调用方须核对路径未变。"""
     extension = extension.lower()
     if extension not in ('png', 'jpg', 'tiff'):
         raise StorageError('照片格式无效。')
-    folder = resolve_directory(root, info=info, mode=mode)
+    folder = resolve_directory(root, info=info, mode=mode, reserve=reserve)
     path = folder / '.capture-rows.json'
     identity = {**info.identity_payload(), 'field_tag_code': info.code}
     if path.is_symlink():
@@ -134,7 +140,7 @@ def prepare_row_storage(root: Path, *, info, mode: str, extension: str) -> RowSt
     key = str(info.planting_entry_id)
     prefix = info.filename_prefix
     notice = ''
-    with _rows_lock(folder):
+    with _rows_lock(folder) if reserve else nullcontext():
         try:
             index = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {'version': 2, 'rows': {}}
             if index.get('version') != 2 or not isinstance(index.get('rows'), dict):
@@ -153,11 +159,13 @@ def prepare_row_storage(root: Path, *, info, mode: str, extension: str) -> RowSt
             return RowStorage(folder, old['prefix'], old['extension'], notice)
         if any(row['prefix'].casefold() == prefix.casefold() for row in index['rows'].values()):
             raise StorageError('文件名前缀已归属于另一田间行，不能覆盖或续拍。')
-        if any(p.name.casefold().startswith((prefix + '_Rep').casefold()) for p in folder.iterdir()):
+        if folder.is_dir() and any(p.name.casefold().startswith((prefix + '_Rep').casefold()) for p in folder.iterdir()):
             raise StorageError('该文件名前缀已有未绑定照片，不能认定为本行已拍，请选择新根目录。')
         longest = folder / f'{prefix}_Rep20_front_raw.tiff'
         if len(str(longest).encode('utf-16-le')) // 2 > 240:
             raise StorageError('照片完整路径过长，请选择更短的保存根目录。')
+        if not reserve:
+            return RowStorage(folder, prefix, extension, notice)
         index['rows'][key] = {'identity': identity, 'prefix': prefix, 'extension': extension,
                              'row_no': info.row_no, 'current_material_no': info.accession_no}
         temporary = path.with_name('.capture-rows.' + uuid4().hex + '.tmp')

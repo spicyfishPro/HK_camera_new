@@ -499,8 +499,8 @@ class PhotoGallery(QWidget):
         self.rebuild()
         self.scan()
 
-    def mark_complete(self):
-        self._complete = True
+    def mark_complete(self, complete=True):
+        self._complete = complete
         self.rebuild()
 
     def scan(self):
@@ -564,7 +564,9 @@ class PhotoGallery(QWidget):
         self.model.replace_entries(entries)
         if not self._follow:
             self.list.horizontalScrollBar().setValue(position)
-        counts = {s: sum(e.state == s for e in entries) for s in STATES}
+        # 重拍期间原图仍有效。一张照片的不同尝试只计算一个已保存位置。
+        saved = len({(e.rep, e.side or "") for e in self.entries.values()
+                     if e.state in ("saved", "history")})
         pending = sum(
             e.state in ("preparing", "quality", "queued", "saving")
             for e in self.entries.values()
@@ -574,7 +576,7 @@ class PhotoGallery(QWidget):
         )
         self.header.setText(
             f"{'已完成田间行' if self._complete else '田间行'}：{self.prefix or '—'}    "
-            f"已保存 {counts['saved'] + counts['history']}    待保存 {pending}    失败 {failed}"
+            f"已保存 {saved}    待保存 {pending}    失败 {failed}"
         )
         self.retry.setEnabled(any(e.state == "failed" for e in self.entries.values()))
 
@@ -585,10 +587,16 @@ class PhotoGallery(QWidget):
             or (self.planting_entry_id is not None and (event.metadata.planting or {}).get("planting_entry_id") != self.planting_entry_id)
         ):
             return
+        if event.state == "capture_failed" and event.path.is_file():
+            # 未通过快门/质量核验的重拍没有改动原图，照片带仍展示磁盘上的版本。
+            self.entries.pop(event.id, None)
+            self.rebuild()
+            self.scan()
+            return
         # 同路径历史项/旧重拍项不再重复计数，当前尝试拥有该位置。
         for key, e in list(self.entries.items()):
             if e.path == event.path and key != event.id:
-                if e.state == "history":
+                if e.state == "history" and event.state == "saved":
                     del self.entries[key]
         existing = self.entries.get(event.id)
         modified = existing.modified if existing else time.time()
@@ -602,7 +610,7 @@ class PhotoGallery(QWidget):
                 entry.path == event.path
                 and key != event.id
                 and entry.sequence < sequence
-                and entry.state in ("saved", "capture_failed")
+                and (entry.state == "capture_failed" or (entry.state == "saved" and event.state == "saved"))
             ):
                 del self.entries[key]
                 if self.viewer.entry and self.viewer.entry.key == key:

@@ -15,6 +15,8 @@ import numpy as np
 
 from .acquisition_metadata import CaptureMetadata, FrameSnapshot, save_bgr_atomic
 from .correction import CorrectionSnapshot
+from .field_tag_lookup import detect_field_tag_qr
+from .retake_storage import Original, replace_selected
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +53,16 @@ class CaptureJob:
     overwrite: bool = False
     submitted_at: float = field(default_factory=time.perf_counter)
     reporting: dict | None = field(default=None, compare=False, repr=False)
+    # 二维码任务只允许保存快门新帧中与预查身份相同的唯一挂牌。
+    expected_tag: str | None = None
+    cancelled: threading.Event | None = field(default=None, compare=False, repr=False)
+    confirm_storage: Callable[[], None] | None = field(default=None, compare=False, repr=False)
+    original: Original | None = None
+    require_quality: bool = False
+
+    def check_current(self):
+        if self.cancelled is not None and self.cancelled.is_set():
+            raise ValueError("采集页面或相机已变化，请重新核对挂牌")
 
     @property
     def id(self) -> str:
@@ -203,6 +215,7 @@ class CapturePipeline:
         job = record.job
         try:
             started = time.perf_counter()
+            job.check_current()
             snapshot = job.get_frame()
             if snapshot is None:
                 raise RuntimeError("没有取得新的相机帧")
@@ -267,6 +280,13 @@ class CapturePipeline:
                 record.images.append((job.raw_path, raw, raw_meta))
                 record.raw_thumbnail = preview(raw)
             record.timings["rotate_s"] = time.perf_counter() - started
+            if job.expected_tag:
+                started = time.perf_counter()
+                job.check_current()
+                detected = detect_field_tag_qr(image)
+                if job.expected_tag != meta.field_tag_code or detected.code != job.expected_tag:
+                    raise ValueError(f"快门画面为 {detected.code}，与锁定的 {job.expected_tag} 不符")
+                record.timings["verify_qr_s"] = time.perf_counter() - started
             record.thumbnail = preview(image)
             started = time.perf_counter()
             if job.scorer is not None:
@@ -283,7 +303,20 @@ class CapturePipeline:
             else:
                 record.message = "无质量评分"
             record.timings["quality_s"] = time.perf_counter() - started
-            # 不通过也保存，与既有覆盖式重拍行为一致。
+            if job.require_quality or job.original or job.expected_tag:
+                if record.score is None:
+                    raise ValueError("质量评分失败，请检查评分模型后重拍")
+                if not record.passed:
+                    raise ValueError(f"质量不合格（{record.score:.1f} > {job.threshold:g}），请调整后重拍")
+            job.check_current()
+            if job.original:
+                job.original.check(job.path, job.raw_path)
+            elif job.require_quality and any(p and (p.exists() or p.is_symlink()) for p in (job.path, job.raw_path)):
+                raise ValueError("照片位置已有文件，请重置后重新核对，不会自动覆盖")
+            if job.confirm_storage:
+                job.confirm_storage()
+            # 一旦进入保存阶段，切页也不能丢弃已通过质量和身份核验的照片。
+            job.check_current()
             record.quality_ready = True
             del snapshot, corrected, image
             with self._lock:
@@ -301,6 +334,7 @@ class CapturePipeline:
             log.exception("capture preparation failed id=%s", job.id)
             with self._lock:
                 # 取帧/预处理失败没有可重试保存的成品，让用户重新抓拍。
+                record.passed = False
                 record.state = "capture_failed"
                 record.message = str(exc)
                 self._emit(record)
@@ -328,14 +362,22 @@ class CapturePipeline:
             0.0, started - job.submitted_at - record.timings.get("ready_s", 0)
         )
         try:
-            for path, image, metadata in record.images:
-                if path in record.completed:
-                    continue
-                result = self._saver(image, path, metadata, overwrite=job.overwrite)
-                record.completed.add(path)
-                if path == job.path and self.primary_saved is not None:
-                    # 主图成功即记录；raw 失败后的重试不会再次累计。
+            if job.original:
+                results = replace_selected(job.original, record.images, self._saver)
+                record.completed.update(path for path, _, _ in record.images)
+                if self.primary_saved:
                     self.primary_saved(job)
+            else:
+                results = []
+                for path, image, metadata in record.images:
+                    if path in record.completed:
+                        continue
+                    results.append(self._saver(image, path, metadata, overwrite=job.overwrite))
+                    record.completed.add(path)
+                    if path == job.path and self.primary_saved is not None:
+                        # 主图成功即记录；raw 失败后的重试不会再次累计。
+                        self.primary_saved(job)
+            for result in results:
                 record.timings["encode_s"] = (
                     record.timings.get("encode_s", 0) + result.encode_s
                 )

@@ -334,4 +334,5 @@ class Registration(QWidget):
         self.confirm.setText("✓ " + number(person["id"]))
         self.confirm.setStyleSheet("color: #97dcaf;")
         self.confirm.setToolTip(f"{name} · {number(person['id'])}，点击更换拍摄人")
+        self.name.clearFocus()
         self.changed.emit()

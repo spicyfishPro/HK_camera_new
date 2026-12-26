@@ -44,7 +44,7 @@ GRAIN_SIDES = (("", ""),)
 
 
 class _CellButton(QPushButton):
-    """单格按钮 — 固定大小、纯色背景、点击可跳转。"""
+    """单格进度指示器。"""
 
     __slots__ = ("rep", "side")
 
@@ -101,6 +101,8 @@ class SpikePanel(QGroupBox):
         self._precheck: Optional[Callable[[], tuple[bool, str]]] = None
         self._start_busy: bool = False
         self._capture_busy = False
+        self.automatic = False
+        self.locked = False
         self._completion_announced = False
         self._reset_timer = QTimer(self)
         self._reset_timer.setSingleShot(True)
@@ -143,7 +145,8 @@ class SpikePanel(QGroupBox):
         if self.workflow.is_complete() and not self._capture_busy and not self._completion_announced:
             self._completion_announced = True
             self.workflow_completed.emit()
-            self._reset_timer.start(self._AUTO_RESET_DELAY_MS)
+            if not self.automatic:
+                self._reset_timer.start(self._AUTO_RESET_DELAY_MS)
 
     # ---------------- 显示辅助 ----------------
 
@@ -237,13 +240,16 @@ class SpikePanel(QGroupBox):
 
     # ---------------- 启动 / 重置 ----------------
 
-    def start_with_prefix(self, prefix: str) -> bool:
+    def positions(self):
+        return [(rep, side) for rep in range(1, self._default_reps + 1) for side in self._side_keys]
+
+    def start_with_prefix(self, prefix: str, *, checked=False, existing=None) -> bool:
         """使用已确定的品种前缀真正启动现有工作流。"""
         if not prefix or not prefix.strip():
             QMessageBox.warning(self, self.title(),
                                 "请先扫码或输入挂牌号，确认田间行")
             return False
-        if self._precheck is not None:
+        if not checked and self._precheck is not None:
             ok, reason = self._precheck()
             if not ok:
                 QMessageBox.warning(self, self.title(), reason or "未就绪,已取消开始")
@@ -261,20 +267,13 @@ class SpikePanel(QGroupBox):
             QMessageBox.critical(self, self.title(), f"启动失败: {e}")
             return False
         # 扫盘:标绿已拍、CURRENT 跳到第一张未拍;判断是否整套已拍完整
-        if self._disk_checker is not None:
+        if existing is not None:
+            self.workflow.resume_from_disk(lambda rep, side: (rep, side) in existing)
+        elif self._disk_checker is not None:
             self.workflow.resume_from_disk(self._disk_checker)
-            if self.workflow.is_complete():
-                answer = QMessageBox.question(self, "本行已完成",
-                    "当前田间行已有完整照片。是否进入重拍？\n重拍会替换所选位置的照片，不增加完成位置数。",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No)
-                if answer != QMessageBox.StandardButton.Yes:
-                    self.workflow.reset()
-                    self._clear_grid()
-                    self.workflow_state_changed.emit(False)
-                    return False
-                self.workflow.jump_to(1, self._side_keys[0])
-
+        # 已有完整照片时保持只读。由状态栏提供明确的多选重拍入口。
+        self._completion_announced = self.workflow.is_complete()
+        self._reset_timer.stop()
         self._rebuild_grid()
         self.workflow_state_changed.emit(True)
         cur = self.workflow.current_step()
@@ -304,20 +303,15 @@ class SpikePanel(QGroupBox):
     def _on_reset_clicked(self) -> None:
         if self._capture_busy:
             return
-        if self.workflow.active and not self.workflow.is_complete():
+        if self.workflow.active and not self.workflow.is_complete() and (not self.automatic or self.locked):
             ok = QMessageBox.question(
-                self, "确认", "当前进度将丢失,确定重置?",
+                self, "确认", "已保存的照片会保留，日后可续拍。确定结束当前采集并重置？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
             if ok != QMessageBox.StandardButton.Yes:
                 return
-        self._reset_timer.stop()
-        self.workflow.reset()
-        self._completion_announced = False
-        self._clear_grid()
-        self._show_collision("", ok=True)
-        self._refresh()
+        self.release()
         self.workflow_state_changed.emit(False)
 
     def _auto_reset_after_complete(self) -> None:
@@ -343,7 +337,8 @@ class SpikePanel(QGroupBox):
         self._refresh()
         if not has_next:
             self.workflow_completed.emit()
-            self._reset_timer.start(self._AUTO_RESET_DELAY_MS)
+            if not self.automatic:
+                self._reset_timer.start(self._AUTO_RESET_DELAY_MS)
 
     def apply_fail(self, score: float) -> None:
         if not self.workflow.active:
@@ -434,31 +429,36 @@ class SpikePanel(QGroupBox):
             w = w.parentWidget()
 
     def _on_cell_clicked(self, btn: _CellButton) -> None:
-        if not self.workflow.active or self._capture_busy:
-            return
-        cur = self.workflow.current_step()
-        if cur is not None and cur.rep == btn.rep and cur.side == btn.side:
-            return
-        desc = self._step_desc(btn.rep, btn.side)
-        ok = QMessageBox.question(
-            self, "跳转",
-            f"跳到 {desc}?\n(继续后该格变成 当前,需覆盖式拍照)",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if ok != QMessageBox.StandardButton.Yes:
-            return
-        try:
-            self.workflow.jump_to(btn.rep, btn.side)
-        except Exception as e:
-            QMessageBox.critical(self, "跳转", f"失败: {e}")
-            return
+        # 位置格只做进度展示。避免点击跳转绕过重拍选择或跳过缺失位置。
+        if self.workflow.is_complete():
+            self._show_collision("请在上方选择重拍位置。", ok=True)
+
+    def set_automatic(self, enabled):
+        if self.automatic != enabled:
+            self.automatic = enabled
+            self.btn_start.setVisible(not enabled)
+            self._refresh()
+
+    def select_retakes(self, positions):
+        self.workflow.select_retakes(positions)
+        self._completion_announced = False
+        self._reset_timer.stop()
+        self._show_collision("仅覆盖已确认的重拍位置。", ok=True)
+        self._refresh()
+
+    def release(self):
+        """调用方负责核对没有仍在保存的任务。"""
+        self._reset_timer.stop()
+        self.workflow.reset()
+        self._completion_announced = False
+        self._clear_grid()
+        self._show_collision("", ok=True)
         self._refresh()
 
     def _refresh(self) -> None:
         active = self.workflow.active
 
-        if active and self._disk_checker is not None:
+        if active and not self.automatic and self._disk_checker is not None:
             self.workflow.reevaluate_disk(self._disk_checker)
 
         configurable = not active and not self._start_busy
@@ -466,8 +466,8 @@ class SpikePanel(QGroupBox):
         self.sp_start_rep.setEnabled(False)
         if self.cb_start_side is not None:
             self.cb_start_side.setEnabled(False)
-        self.btn_start.setEnabled(configurable)
-        self.btn_reset.setEnabled(active and not self._capture_busy)
+        self.btn_start.setEnabled(configurable and not self.automatic)
+        self.btn_reset.setEnabled((active or self.automatic) and not self._capture_busy)
 
         if active and self._cells:
             steps = self.workflow.steps()
@@ -476,12 +476,12 @@ class SpikePanel(QGroupBox):
 
         cur = self.workflow.current_step()
         if cur is None and not self.workflow.active:
-            self.lbl_current.setText("尚未启动 — 扫码或输入挂牌号，核验后开始")
+            self.lbl_current.setText("等待预览自动识别挂牌" if self.automatic else "请手输挂牌号并点开始")
             self.lbl_current.setStyleSheet("color: #aaa; font-size: 11px;")
         elif self.workflow.is_complete():
             self.lbl_current.setText(
                 f"✓ 完成({self.workflow.prefix},共 {self.workflow.total} Rep)"
-                f" — 1.5s 后自动重置"
+                + (" · 可选择重拍" if self.automatic or not self._reset_timer.isActive() else " · 即将重置")
             )
             self.lbl_current.setStyleSheet(
                 "color: #4caf50; font-size: 12px; font-weight: 600;"

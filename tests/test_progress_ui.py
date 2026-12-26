@@ -3,7 +3,9 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock
+from qr_frames import card, feed
+from test_capture_ui import pump
 
 from core.progress_sync import SyncService
 from capture_fixtures import tag_payload, tag_info
@@ -26,8 +28,13 @@ class ProgressUiTests(unittest.TestCase):
         self.widget._save_root.mkdir()
         self.widget._save_dir = self.widget._save_root
         self.widget.le_bearer_key.setText('secret-a')
+        self.widget._append_capture_log = Mock()
+        self.widget.show()
+        self.app.processEvents()
 
     def tearDown(self):
+        pump(lambda: not self.widget._pending())
+        self.widget._stream = None
         self.widget.shutdown()
         self.widget.close()
         self.service.close()
@@ -36,14 +43,23 @@ class ProgressUiTests(unittest.TestCase):
 
     def qr(self, group_id, name, material, *, entry=1, source='qr', ck=False):
         self.widget._set_prefix_source(source)
-        self.widget._clear_tag_identity()
-        self.widget._qr_request_id += 1
-        rid = self.widget._qr_request_id
-        self.widget._qr_request_code = f'P{entry}'
-        self.widget._set_qr_request_pending(True)
         payload = tag_payload(entry=entry, population_id=group_id, group=name, number=material, ck=ck)
         reply = _FakeReply(200, json.dumps(payload, ensure_ascii=False).encode())
-        self.widget._on_field_tag_reply_finished(rid, reply)
+        with patch.object(self.widget, "_request_field_tag_api") as api:
+            if source == "qr":
+                feed(self.widget, card(f"P{entry}"))
+            else:
+                self.widget.le_prefix.setText(f"P{entry}")
+                self.widget.spike_panel.btn_start.click()
+            api.assert_called_once_with(self.widget._qr_request_id, f"P{entry}")
+        self.widget._on_field_tag_reply_finished(self.widget._qr_request_id, reply)
+        if not ck:
+            self.assertTrue(pump(lambda: self.widget.spike_panel.workflow.active))
+
+    def take(self):
+        self.widget.snap()
+        self.assertTrue(pump(lambda: not self.widget._pending()))
+        self.assertGreater(self.widget.spike_panel.workflow.saved_count, 0)
 
     def reset(self):
         self.widget.spike_panel.workflow.reset()
@@ -54,10 +70,11 @@ class ProgressUiTests(unittest.TestCase):
         first = self.widget._save_dir
         self.assertEqual(first.name, '群体甲_麦穗_张三')
         self.assertTrue(self.widget.spike_panel.workflow.active)
+        self.take()
         self.assertFalse(self.widget.le_bearer_key.isEnabled())
         self.widget._refresh_capture_capacity()
         self.assertFalse(self.widget.btn_choose_dir.isEnabled())
-        (first/'RIL8_行1_Rep1_front.png').touch()
+        self.assertTrue((first/'RIL8_行1_Rep1_front.png').exists())
         self.reset()
         self.qr(1, '群体甲', 'RIL8', entry=2)
         self.assertEqual(first, self.widget._save_dir)
@@ -95,7 +112,6 @@ class ProgressUiTests(unittest.TestCase):
         self.assertIsNone(self.widget._report_context)
 
     def test_required_positions_cannot_be_shortened_and_complete_row_can_retake(self):
-        from PyQt6.QtWidgets import QMessageBox
         panel = self.widget.spike_panel
         panel.sp_total.setValue(1)
         panel.sp_start_rep.setValue(4)
@@ -104,16 +120,20 @@ class ProgressUiTests(unittest.TestCase):
         self.assertEqual(len(panel.workflow.steps()), 10)
         self.assertEqual(panel.workflow.current_step().rep, 1)
         self.assertFalse(panel.sp_total.isEnabled())
+        self.take()
         folder = self.widget._save_dir
         for rep in range(1, 6):
             for side in ('front', 'side'):
                 (folder / f'RIL8_行1_Rep{rep}_{side}.png').touch()
         self.reset()
-        with patch('ui.spike_panel.QMessageBox.question', return_value=QMessageBox.StandardButton.Yes):
+        with patch('ui.spike_panel.QMessageBox.question') as question:
             self.qr(1, '群体甲', 'RIL8')
+            question.assert_not_called()
         self.assertTrue(panel.workflow.active)
-        self.assertFalse(panel.workflow.is_complete())
-        self.assertEqual((panel.workflow.current_step().rep, panel.workflow.current_step().side), (1, 'front'))
+        self.assertTrue(panel.workflow.is_complete())
+        self.assertIsNone(panel.workflow.current_step())
+        self.assertFalse(self.widget.btn_snap.isEnabled())
+        self.assertEqual(self.widget.banner.action.text(), "选择重拍位置")
 
     def test_retry_registers_key_without_new_capture(self):
         self.widget._retry_progress_sync()
@@ -128,6 +148,7 @@ class ProgressUiTests(unittest.TestCase):
         self.assertNotEqual(self.widget._qr_request_id, 12)
         self.widget.set_bearer_key('secret-a')
         self.qr(1, '群体甲', 'A1')
+        self.take()
         original_context = dict(self.widget._report_context)
         self.widget.set_bearer_key('secret-b')
         self.assertEqual(self.widget.le_bearer_key.text(), 'secret-a')

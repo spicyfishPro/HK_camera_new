@@ -116,6 +116,15 @@ class OfflineTagDatabase:
                 raise FieldTagError("设备拍摄名单无效，请重新导出")
         return cls(path, exported_at, fields, external, people, version, candidates)
 
+    def check_current(self):
+        """每次抓拍检查所选库是否仍是打开的版本，不重复执行查码 SQL。"""
+        try:
+            if _file_version(self.path) == self._version:
+                return
+        except OSError:
+            pass
+        raise FieldTagError("本地挂牌库已变化或不可用，请重新选择挂牌库并登记。")
+
     def find_people(self, name):
         from .device_auth import validated_candidates
 

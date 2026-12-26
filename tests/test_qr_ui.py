@@ -124,6 +124,7 @@ class QrUiTests(unittest.TestCase):
         self.widget = CaptureWidget("wheat")
 
     def tearDown(self):
+        self.widget._stream = None
         self.widget.shutdown()
         self.widget.close()
         self.app.processEvents()
@@ -175,26 +176,33 @@ class QrUiTests(unittest.TestCase):
             thread.assert_not_called()
         self.assertFalse(self.widget._qr_request_pending)
 
-    def test_repeated_start_is_ignored_while_pending(self):
+    def test_repeated_frames_and_old_start_never_duplicate_pending_query(self):
+        from qr_frames import card, feed
         self._select_qr_mode()
+        self.widget.show()
         self.widget.le_bearer_key.setText("wft_test")
-        self.widget._latest_preview_bgr = np.zeros((20, 20, 3), dtype=np.uint8)
-        with patch("ui.capture_widget.threading.Thread") as thread:
-            thread.return_value.start = Mock()
+        self.assertTrue(self.widget.spike_panel.btn_start.isHidden())
+        with patch.object(self.widget, "_request_field_tag_api") as api:
+            feed(self.widget, card("P1"), count=2)
+            api.assert_not_called()
+            feed(self.widget, card("P1"), count=4)
             self.widget._on_workflow_start_requested()
-            self.widget._on_workflow_start_requested()
-            self.assertEqual(thread.call_count, 1)
+            api.assert_called_once_with(self.widget._qr_request_id, "P1")
         self.assertTrue(self.widget._qr_request_pending)
 
     def test_success_response_uses_current_member_and_row_prefix(self):
+        from qr_frames import card, feed
+        from test_capture_ui import pump
         self._select_qr_mode()
+        self.widget.show()
+        self.widget.le_bearer_key.setText("test")
         with tempfile.TemporaryDirectory() as folder:
             self.widget._save_dir = Path(folder)
-            self.widget._qr_request_id = 5
-            self.widget._qr_request_code = 'PABC123'
-            self.widget._set_qr_request_pending(True)
+            with patch.object(self.widget, "_request_field_tag_api"):
+                feed(self.widget, card("PABC123"))
             reply = _FakeReply(200, json.dumps(tag_payload(number='RIL8', code='PABC123')).encode())
-            self.widget._on_field_tag_reply_finished(5, reply)
+            self.widget._on_field_tag_reply_finished(self.widget._qr_request_id, reply)
+            self.assertTrue(pump(lambda: self.widget.spike_panel.workflow.active))
             self.assertEqual(self.widget.le_prefix.text(), 'PABC123')
             self.assertEqual(self.widget.spike_panel.workflow.prefix, 'RIL8_行1')
             self.assertFalse(self.widget._qr_request_pending)

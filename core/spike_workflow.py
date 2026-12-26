@@ -41,6 +41,7 @@ class Step:
     quality_passed: bool | None = None
     saved: bool = False
     overwrite_allowed: bool = False
+    selected_retake: bool = False
 
     @property
     def label(self) -> str:
@@ -186,6 +187,45 @@ class SpikeWorkflow:
 
     # ---------- 推进 ----------
 
+    @property
+    def saved_count(self) -> int:
+        # 重拍时，原图在成功替换前仍是已保存的位置。
+        return sum(s.selected_retake or s.status in (StepStatus.SKIPPED, StepStatus.PASSED)
+                   for s in self._steps)
+
+    @property
+    def retaking(self) -> bool:
+        return any(s.selected_retake for s in self._steps)
+
+    def missing(self) -> list[Step]:
+        return [s for s in self._steps
+                if not s.selected_retake and s.status not in (StepStatus.SKIPPED, StepStatus.PASSED)]
+
+    def select_retakes(self, positions: set[tuple[int, str]]) -> None:
+        """仅完整一套可以进入多选重拍。每个获准位置只替换一次，按原顺序推进。"""
+        if not self.is_complete() or self.saved_count != len(self._steps):
+            raise ValueError("请等整套照片保存完成后再选择重拍")
+        if not positions or not positions <= {(s.rep, s.side) for s in self._steps}:
+            raise ValueError("请选择有效的重拍位置")
+        self.session_id = uuid4().hex
+        self._cur = -1
+        for i, step in enumerate(self._steps):
+            step.capture_id = None
+            step.overwrite_allowed = step.selected_retake = (step.rep, step.side) in positions
+            if step.selected_retake:
+                step.status = StepStatus.PENDING
+                if self._cur == -1:
+                    self._cur = i
+                    step.status = StepStatus.CURRENT
+
+    def cancel_capture(self, session: str, capture_id: str) -> None:
+        """快门失败没有写盘，既不前进，也不因此赋予覆盖权限。"""
+        step = self.current_step()
+        if session == self.session_id and step and step.capture_id == capture_id:
+            step.capture_id = None
+            step.quality_passed = None
+            step.status = StepStatus.CURRENT
+
     def bind_capture(self, capture_id: str) -> None:
         step = self.current_step()
         if step is None:
@@ -217,6 +257,8 @@ class SpikeWorkflow:
                     self._steps[nxt].status = StepStatus.CURRENT
         if saved:
             step.saved = True
+            if step.quality_passed:
+                step.overwrite_allowed = step.selected_retake = False
             step.status = StepStatus.PASSED if step.quality_passed else StepStatus.FAILED
         if save_failed:
             step.status = StepStatus.SAVE_FAILED
@@ -253,6 +295,8 @@ class SpikeWorkflow:
         目标格变 CURRENT,已 PASSED/FAILED 状态在其它格上保留。"""
         if not self._active:
             raise RuntimeError("工作流未启动")
+        if self.retaking:
+            raise RuntimeError("正在按选择顺序重拍，不能跳转到其他位置")
         idx = _step_index(rep, side, self._total, self._sides)
         if idx == self._cur and self._steps[idx].status in (StepStatus.CURRENT, StepStatus.FAILED):
             return
@@ -275,7 +319,7 @@ class SpikeWorkflow:
         if not self._active:
             return
         for s in self._steps:
-            if s.status in (StepStatus.PASSED, StepStatus.FAILED, StepStatus.CURRENT,
+            if s.selected_retake or s.status in (StepStatus.PASSED, StepStatus.FAILED, StepStatus.CURRENT,
                             StepStatus.SAVING, StepStatus.SAVE_FAILED):
                 continue
             s.status = StepStatus.SKIPPED if checker(s.rep, s.side) else StepStatus.PENDING

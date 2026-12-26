@@ -9,7 +9,7 @@ import tempfile
 import time
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -167,6 +167,7 @@ def render_offline(app, output):
         write_tag_database(
             folder / "field-tags-20261225.sqlite3",
             tag_payload(code="P123", row="006", number="RIL245", name="界面验证材料"),
+            tag_payload(entry=2, code="P124", row="007", number="RIL246", name="下一份测试材料"),
             people=((12, "测试拍摄人"),),
         )
         with patch("ui.capture_widget.BRISQUEScorer", return_value=_FakeScorer()), \
@@ -183,6 +184,8 @@ def render_offline(app, output):
             source.registration.submit()
             tab = window.wheat_tab
             tab._save_root = tab._save_dir = folder / "photos"
+            tab._append_capture_log = Mock()
+            tab.cb_rotate.setCurrentIndex(tab.cb_rotate.findData(0))
             tab.btn_prefix_qr.click()
             qr = cv2.QRCodeEncoder_create().encode("P123")
             frame = np.full((800, 1000, 3), 255, np.uint8)
@@ -190,15 +193,14 @@ def render_offline(app, output):
                 cv2.resize(qr, (500, 500), interpolation=cv2.INTER_NEAREST), cv2.COLOR_GRAY2BGR
             )
             cv2.putText(frame, "TEST", (30, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (70, 70, 70), 2)
-            tab._show_preview_frame(frame)
-            tab._on_workflow_start_requested()
-            for _ in range(15):
-                settle(app)
-                if not tab._qr_request_pending:
-                    break
+            from qr_frames import feed
+            from test_capture_ui import pump
+            feed(tab, frame)
+            pump(lambda: tab.spike_panel.workflow.active)
             if not tab.spike_panel.workflow.active:
                 raise RuntimeError("离线扫码未启动")
             for width, height in ((1000, 600), (1366, 768)):
+                feed(tab, frame, count=1)
                 window.resize(width, height)
                 window._cancel_auto_connect()
                 settle(app)
@@ -210,7 +212,58 @@ def render_offline(app, output):
                 target = output / f"offline-{width}x{height}-scale{scale}.png"
                 if not window.grab().save(str(target)):
                     raise RuntimeError(f"无法输出截图: {target}")
+            from PyQt6.QtCore import QTimer
+            from qr_frames import card
+
+            def snap_state(name):
+                settle(app)
+                tab.view.fit_to_window()
+                if not window.grab().save(str(output / f"auto-{name}-scale{scale}.png")):
+                    raise RuntimeError("采集状态截图失败")
+
+            if not tab.btn_snap.isEnabled():
+                raise RuntimeError("检测到有效挂牌后抓拍没有就绪")
+            tab.btn_snap.click()
+            assert pump(lambda: not tab._pending())
+            feed(tab, frame, 1)
+            snap_state("locked")
+            next_frame = card("P124", width=1000, height=800)
+            cv2.putText(next_frame, "TEST - P124", (30, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (70, 70, 70), 2)
+            feed(tab, next_frame)
+            assert pump(lambda: tab.auto._operation == "switch")
+            window.resize(1000, 600)
+            snap_state("conflict-small")
+            window.resize(1366, 768)
+            feed(tab, next_frame, 1)
+            snap_state("conflict")
+            tab.banner.cancel.click()
+            feed(tab, frame)
+            assert pump(lambda: tab.btn_snap.isEnabled())
+            for _ in range(9):
+                feed(tab, frame, 1)
+                tab.btn_snap.click()
+                assert pump(lambda: not tab._pending())
+            assert tab.spike_panel.workflow.is_complete()
+            feed(tab, frame, 1)
+            snap_state("complete")
+            saved = []
+
+            def choose():
+                dialog = app.activeModalWidget()
+                if dialog:
+                    try:
+                        dialog.boxes[2, "side"].click()
+                        dialog.boxes[4, "front"].click()
+                        app.processEvents()
+                        saved.append(dialog.grab().save(str(output / f"auto-picker-scale{scale}.png")))
+                    finally:
+                        dialog.reject()
+
+            QTimer.singleShot(100, choose)
+            tab.banner.action.click()
+            assert saved == [True]
         finally:
+            window.wheat_tab._stream = None
             window.close()
             settle(app)
 

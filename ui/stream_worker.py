@@ -55,6 +55,8 @@ class StreamWorker(QThread):
         # "已 emit、主线程尚未显示"状态，避免 25MP 长时取流时堆积。
         self._display_slot_available = threading.Event()
         self._display_slot_available.set()
+        # 分发槽归还前不会再写这个时间，UI 可以排除积压的旧预览。
+        self.display_timestamp: float = 0.0
         self._last_emit_ts: float = 0.0
         self._emit_interval: float = 1.0 / _DISPLAY_MAX_FPS
         self._saving = False
@@ -277,6 +279,7 @@ class StreamWorker(QThread):
                         disp = self._downscale_for_display(bgr)
                         if self._correction is not None and self._correction.enabled:
                             disp = self._correction.apply_display(disp)
+                        self.display_timestamp = now
                         self.frame_ready.emit(disp)
                         self._last_emit_ts = now
                     except Exception:
