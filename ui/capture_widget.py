@@ -28,7 +28,7 @@ from PyQt6.QtWidgets import (
     QListWidget, QListWidgetItem, QTabWidget, QFileDialog, QMessageBox,
     QSizePolicy, QApplication, QAbstractSpinBox, QButtonGroup,
     QGraphicsView, QGraphicsScene, QGraphicsPixmapItem, QGraphicsPolygonItem,
-    QFrame, QScrollArea, QSplitter,
+    QFrame, QScrollArea, QSplitter, QStackedWidget,
 )
 
 from core import naming, wb_config
@@ -47,12 +47,22 @@ from core.field_tag_lookup import (
     parse_field_tag_response,
 )
 from core.offline_tags import OfflineTagDatabase
-from core.device_auth import DeviceError, number as person_number
+from core.device_auth import DeviceError
 from core.field_tag_lookup import parse_field_tag_data
 from core.paths import CALIB_DIR as _CALIB_DIR, LOGS_DIR as _LOG_DIR, CAPTURE_LOG as _CAPTURE_LOG
 from core.quality import BRISQUEScorer, DEFAULT_THRESHOLD
 from .auto_capture import AutoCapture
-from .capture_status import CaptureStatus
+from . import repetitions
+from .classic import layout as classic_view
+from .capture_status import CaptureStatus, position
+from .controls import (
+    ChoiceBox, DecimalBox, FittingLabel, InfoButton, IntegerBox, WrappingLabel,
+    button, glyph, label, rule, set_symbol,
+)
+from .style import themed
+from .style import (
+    ACCENT, DANGER, ERROR, INK, KEY_EDGE, MUTED, ON_PRIMARY, PHOTO_MARK, SUCCESS, canvas, color as resolve,
+)
 from .spike_panel import SpikePanel, WHEAT_SIDES, GRAIN_SIDES
 from .stream_worker import StreamWorker
 from .photo_gallery import PhotoGallery
@@ -65,7 +75,7 @@ Mode = Literal["wheat", "grain"]
 
 
 class _MiniMap(QWidget):
-    """左上角全景缩略图(放大后显示)。画缩略图 + 当前可视区黄框。
+    """左上角全景缩略图(放大后显示)。画缩略图 + 当前可视区框。
     只读不交互,鼠标事件穿透给底下的画面。"""
 
     def __init__(self, parent=None):
@@ -87,13 +97,18 @@ class _MiniMap(QWidget):
         p = QPainter(self)
         p.drawPixmap(0, 0, self._thumb)
         # 外边框
-        p.setPen(QPen(QColor("#cccccc"), 1))
+        p.setPen(QPen(QColor(resolve(ON_PRIMARY)), 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRect(0, 0, self.width() - 1, self.height() - 1)
-        # 可视区黄框
+        # 可视区框
         if self._view_rect is not None:
-            p.setPen(QPen(QColor("#FFEB3B"), 2))
-            p.setBrush(QColor(255, 235, 59, 50))
+            # 两道等比描边让缩略图上的取景框在黑底和浅色样本上都能辨认。
+            p.setPen(QPen(QColor(resolve(ON_PRIMARY)), 4))
+            p.drawRect(self._view_rect)
+            p.setPen(QPen(QColor(resolve(PHOTO_MARK)), 2))
+            fill = QColor(resolve(PHOTO_MARK))
+            fill.setAlpha(32)
+            p.setBrush(fill)
             p.drawRect(self._view_rect)
 
 
@@ -104,7 +119,7 @@ class ImageView(QGraphicsView):
       - 滚轮:以鼠标为锚点缩放(0.05× ~ 50×)
       - 左键拖动:平移
       - 双击:在「适应窗口」与「100% 实际像素」之间切换
-      - 右上角:显示当前缩放百分比
+      - 工具栏:显示当前缩放百分比
       - 左上角:放大后显示全景缩略图 + 可视区框
 
     保存路径不受显示缩放影响 — snap 走 stream.latest_frame 全分辨率快照。
@@ -114,6 +129,8 @@ class ImageView(QGraphicsView):
     _MAX_ZOOM = 50.0
     _ZOOM_STEP = 1.2
     display_cleared = pyqtSignal()
+    zoom_changed = pyqtSignal(str)
+    device_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -123,10 +140,10 @@ class ImageView(QGraphicsView):
         self._pixmap_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self._scene.addItem(self._pixmap_item)
         self._qr_outline_item = QGraphicsPolygonItem()
-        qr_pen = QPen(QColor("#32CD32"), 4)
-        qr_pen.setCosmetic(True)
-        self._qr_outline_item.setPen(qr_pen)
-        self._qr_outline_item.setBrush(QBrush(QColor(50, 205, 50, 35)))
+        pen = QPen(QColor(resolve(PHOTO_MARK)), 3)
+        pen.setCosmetic(True)
+        self._qr_outline_item.setPen(pen)
+        self._qr_outline_item.setBrush(QBrush(Qt.BrushStyle.NoBrush))
         self._qr_outline_item.setZValue(10)
         self._qr_outline_item.hide()
         self._scene.addItem(self._qr_outline_item)
@@ -142,10 +159,10 @@ class ImageView(QGraphicsView):
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.setBackgroundBrush(QColor("#000"))
+        canvas(self)
         self.setFrameShape(QFrame.Shape.NoFrame)
 
-        # 底部照片带展开时允许实时画面随剩余空间缩小，避免小屏裁切。
+        # 侧边照片栏展开时允许实时画面随剩余空间缩小，避免小屏裁切。
         self.setMinimumSize(240, 180)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -153,15 +170,25 @@ class ImageView(QGraphicsView):
         self._has_first_frame: bool = False
         self._last_pix_size = None  # 记录尺寸,变化时重置 scene rect
 
-        # 缩放百分比指示(右上角)
-        self._zoom_label = QLabel(self.viewport())
-        self._zoom_label.setStyleSheet(
-            "background-color: rgba(0, 0, 0, 150);"
-            "color: #ddd; padding: 4px 10px; border-radius: 4px;"
-            "font-size: 11px;"
-        )
-        self._zoom_label.setText("—")
-        self._zoom_label.hide()
+        self._auto_fit = True
+        self._fit_timer = QTimer(self)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.timeout.connect(self._fit_if_needed)
+        self._empty = QWidget(self.viewport())
+        empty = QVBoxLayout(self._empty)
+        empty.setSpacing(10)
+        center = Qt.AlignmentFlag.AlignCenter
+        empty.addWidget(glyph("camera", MUTED, 52), 0, center)
+        self._empty_title = label("等待相机连接", "section")
+        self._empty_hint = label("接入相机后，在设备页刷新并连接。")
+        self._empty_hint.setWordWrap(True)
+        self._empty_hint.setAlignment(center)
+        self._empty_button = button("设备管理", symbol="settings", role="secondary")
+        self._empty_button.clicked.connect(self.device_requested)
+        empty.addWidget(self._empty_title, 0, center)
+        empty.addWidget(self._empty_hint)
+        empty.addSpacing(5)
+        empty.addWidget(self._empty_button, 0, center)
 
         # 左上角全景缩略图(放大后才显示)
         self._minimap = _MiniMap(self.viewport())
@@ -169,18 +196,14 @@ class ImageView(QGraphicsView):
         self._MINIMAP_MAX = 180   # 缩略图长边像素
 
         # Overlay 警告 label(顶部居中)
+        self._retry_warning = False
         self._overlay = QLabel(self.viewport())
         self._overlay.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._overlay.setTextFormat(Qt.TextFormat.PlainText)
         self._overlay.setWordWrap(True)
-        self._overlay.setStyleSheet(
-            "background-color: rgba(180, 0, 0, 235);"
-            "color: #FFEB3B;"
-            "font-size: 24px;"
-            "font-weight: 700;"
-            "padding: 14px 28px;"
-            "border-radius: 10px;"
-            "border: 3px solid #FFEB3B;"
+        themed(self._overlay,
+            f"background-color: {DANGER}; color: white;"
+            "font-size: 20px; font-weight: 600; padding: 12px 18px; border-radius: 8px;"
         )
         self._overlay.hide()
         self._overlay_timer = QTimer(self)
@@ -207,9 +230,9 @@ class ImageView(QGraphicsView):
         if self._last_pix_size != pixmap.size():
             self._scene.setSceneRect(self._pixmap_item.boundingRect())
             self._last_pix_size = pixmap.size()
-            if not self._has_first_frame:
-                self._has_first_frame = True
-                self.fit_to_window()
+            self._empty.hide()
+            self._has_first_frame = True
+            self._fit_if_needed()
         # 放大状态下刷新缩略图内容(跟着实时画面更新)
         if self._minimap.isVisible():
             self._update_minimap()
@@ -219,7 +242,10 @@ class ImageView(QGraphicsView):
         self._pixmap_item.setPixmap(QPixmap())
         self._has_first_frame = False
         self._last_pix_size = None
-        self._zoom_label.hide()
+        self._auto_fit = True
+        self.zoom_changed.emit("—")
+        self._empty.show()
+        self._position_empty()
         self._minimap.hide()
         self.display_cleared.emit()
 
@@ -240,8 +266,16 @@ class ImageView(QGraphicsView):
         self._qr_outline_item.hide()
         self._qr_outline_item.setPolygon(QPolygonF())
 
-    def show_warning(self, text: str, duration_ms: int = 3000) -> None:
-        """画面顶部居中叠加红底黄字警告,持续 duration_ms 毫秒。"""
+    def clear_retry_warning(self) -> None:
+        """已重新抓拍时撤掉上次失败提示，保留元数据等其他警告。"""
+        if self._retry_warning:
+            self._overlay_timer.stop()
+            self._overlay.hide()
+            self._retry_warning = False
+
+    def show_warning(self, text: str, duration_ms: int = 3000, *, retry=False) -> None:
+        """画面顶部居中叠加红底白字警告,持续 duration_ms 毫秒。"""
+        self._retry_warning = retry
         self._overlay.setText(text)
         self._overlay.adjustSize()
         self._overlay.raise_()
@@ -252,7 +286,12 @@ class ImageView(QGraphicsView):
 
     # ---------------- 缩放控制 ----------------
 
+    def _fit_if_needed(self):
+        if self._auto_fit and self._has_first_frame:
+            self.fit_to_window()
+
     def fit_to_window(self) -> None:
+        self._auto_fit = True
         if self._pixmap_item.pixmap().isNull():
             return
         self.fitInView(self._pixmap_item, Qt.AspectRatioMode.KeepAspectRatio)
@@ -261,6 +300,9 @@ class ImageView(QGraphicsView):
 
     def zoom_actual(self) -> None:
         """1:1 实际像素。"""
+        if not self._has_first_frame:
+            return
+        self._auto_fit = False
         self.resetTransform()
         self._update_zoom_label()
         self._update_minimap()
@@ -276,6 +318,7 @@ class ImageView(QGraphicsView):
         new = cur * factor
         if new < self._MIN_ZOOM or new > self._MAX_ZOOM:
             return
+        self._auto_fit = False
         self.scale(factor, factor)
         self._update_zoom_label()
         self._update_minimap()
@@ -295,29 +338,39 @@ class ImageView(QGraphicsView):
 
     def _update_zoom_label(self) -> None:
         pct = int(round(self.transform().m11() * 100))
-        self._zoom_label.setText(f"缩放 {pct}%  (双击切换 fit/100%)")
-        self._zoom_label.adjustSize()
-        self._zoom_label.show()
-        self._zoom_label.raise_()
-        self._position_zoom_label()
+        self.zoom_changed.emit(f"{pct}%")
 
-    def _position_zoom_label(self) -> None:
-        vw = self.viewport().width()
-        self._zoom_label.move(
-            max(0, vw - self._zoom_label.width() - 10),
-            10,
-        )
+    def set_camera_ready(self, connected: bool, streaming: bool):
+        title = "等待相机连接"
+        hint = "接入相机后，在设备页刷新并连接。"
+        if connected:
+            title = "等待画面" if streaming else "相机已连接"
+            hint = "正在获取第一帧画面。" if streaming else "点击上方的连续采集，开始实时预览。"
+        self._empty_title.setText(title)
+        self._empty_hint.setText(hint)
+        self._position_empty()
+
+    def _position_empty(self):
+        width = min(380, self.viewport().width())
+        height = min(self._empty.sizeHint().height(), self.viewport().height())
+        self._empty.setGeometry((self.viewport().width() - width) // 2,
+                                (self.viewport().height() - height) // 2, width, height)
 
     def _position_overlay(self) -> None:
         if self._overlay.isHidden():
             return
-        self._overlay.setMaximumWidth(max(1, self.viewport().width() - 12))
+        available = max(1, self.viewport().width() - 12)
+        self._overlay.setMaximumWidth(available)
+        # 短提示按自然宽度排版，避免 QLabel 自动换行拆散“质量不合格”。
+        longest = max((self._overlay.fontMetrics().horizontalAdvance(line)
+                       for line in self._overlay.text().splitlines()), default=0)
+        self._overlay.setWordWrap(longest + 40 > available)
         self._overlay.adjustSize()
         x = max(0, (self.viewport().width() - self._overlay.width()) // 2)
         self._overlay.move(x, 20)
 
     def _update_minimap(self) -> None:
-        """放大(整图装不下)时,左上角显示全景缩略图 + 可视区黄框;否则隐藏。"""
+        """放大(整图装不下)时,左上角显示全景缩略图 + 可视区框;否则隐藏。"""
         pm = self._pixmap_item.pixmap()
         if pm.isNull():
             self._minimap.hide()
@@ -356,7 +409,9 @@ class ImageView(QGraphicsView):
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
         self._position_overlay()
-        self._position_zoom_label()
+        self._position_empty()
+        if self._auto_fit:
+            self._fit_timer.start(0)
         self._update_minimap()
 
 
@@ -375,13 +430,19 @@ class CaptureWidget(QWidget):
 
     _pipeline_event = pyqtSignal(object)
 
-    def __init__(self, mode: Mode, parent=None, pipeline=None, reporter=None):
+    def __init__(self, mode: Mode, parent=None, pipeline=None, reporter=None, *, classic=False, preferences=None):
         super().__init__(parent)
         self.mode: Mode = mode
+        self.classic = classic
+        self._capture_preferences = preferences
+        stored_target = repetitions.stored_reps(mode, preferences)
+        self.reps = stored_target or repetitions.DEFAULTS[mode]
+        self._sync_rep_target = stored_target is not None
         self.reporter = reporter
         self._device = getattr(reporter, 'device', None)
         self._person = None
         self._save_root: Optional[Path] = None
+        self._picked_directory = False
         self._report_context = None
         self._qr_info = None
         self._offline = False
@@ -458,9 +519,15 @@ class CaptureWidget(QWidget):
         # 两页共用采集工作流，籽粒无正侧面。
         self.spike_panel: Optional[SpikePanel] = None
 
-        self._build_ui()
+        self._build_ui(self)
         self.auto = AutoCapture(self)
         self._bind_signals()
+        # 空格由 AutoCapture 的按键过滤器处理，长按与弹窗不能重复触发。
+        # Esc 释放任何输入控件的焦点(让 editingFinished 触发)
+        sc_esc = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        sc_esc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        sc_esc.activated.connect(self._clear_input_focus)
+
         self._device_tag_done.connect(self._start_resolved_tag)
         self._qr_detection_failed.connect(self._on_qr_detection_failed)
         self.view.display_cleared.connect(self._on_preview_cleared)
@@ -470,6 +537,8 @@ class CaptureWidget(QWidget):
         self._refresh_ffc_status()
         self._refresh_wb_preset_label()
         self._update_prefix_source_controls()
+        if not self.classic:
+            self._update_manual_hint(self.spike_panel.workflow, True)
         self._sync_status_timer = QTimer(self)
         self._sync_status_timer.setInterval(1000)
         self._sync_status_timer.timeout.connect(self._refresh_sync_status)
@@ -477,113 +546,313 @@ class CaptureWidget(QWidget):
 
     # ============================== UI ==============================
 
-    def _build_ui(self) -> None:
-        outer = QVBoxLayout(self)
+    def _build_ui(self, host) -> None:
+        if self.classic:
+            return classic_view.build(self, host)
+        outer = QHBoxLayout(host)
         outer.setContentsMargins(0, 0, 0, 0)
-        self.banner = CaptureStatus(self)
-        outer.addWidget(self.banner)
-        self._capture_splitter = QSplitter(Qt.Orientation.Vertical)
-        outer.addWidget(self._capture_splitter)
-        top = QWidget()
-        root = QHBoxLayout(top)
-        root.setContentsMargins(6, 6, 6, 6)
-        root.setSpacing(6)
-
-        # ---- 左栏 ----
-        left = QVBoxLayout()
-        left.setSpacing(6)
-        left.addWidget(self._build_device_ops_group())
-        left.addWidget(self._build_filename_group())
-        # 麦穗:正/反两张;籽粒:每重复一张、无正反。两者都有工作流面板。
-        if self.mode == "wheat":
-            self.spike_panel = SpikePanel(title="麦穗工作流", sides=WHEAT_SIDES,
-                                          default_reps=5)
-        else:
-            self.spike_panel = SpikePanel(title="籽粒工作流", sides=GRAIN_SIDES,
-                                          default_reps=3)
-        self.spike_panel.set_prefix_clearer(self._clear_prefix_after_workflow)
-        self.spike_panel.set_disk_checker(self._spike_file_exists)
-        self.spike_panel.set_precheck(self._spike_precheck)
-        self.spike_panel.start_requested.connect(self._on_workflow_start_requested)
-        self.spike_panel.workflow_state_changed.connect(self._on_workflow_state_changed)
-        self.spike_panel.workflow_completed.connect(self._on_workflow_completed)
-        # 前缀或格式变了 → 面板要重新扫盘
-        self.le_prefix.textChanged.connect(
-            lambda _: self.spike_panel.request_refresh()
-            if self.spike_panel is not None else None
-        )
-        self.cb_format.currentIndexChanged.connect(
-            lambda _: self.spike_panel.request_refresh()
-            if self.spike_panel is not None else None
-        )
-        left.addWidget(self.spike_panel)
-        dev_list = self._build_device_list_group()
-        dev_list.setMinimumHeight(110)   # 给设备列表一个下限,矮屏不被压没
-        left.addWidget(dev_list)
-        left.addWidget(self._build_device_info_group())
-        # 尾部弹性:大屏时多余空间留在底部(控件顶部对齐、完整显示);
-        # 矮屏时内容超出 → 外层滚动区出现滚动条,绝不裁剪。
-        left.addStretch(1)
-
-        left_widget = QWidget()
-        left_widget.setLayout(left)
-        left_scroll = self._wrap_scroll(left_widget)
-
-        # ---- 中间显示 ----
-        self.view = ImageView()
-
-        # ---- 右栏 ----
-        right = QVBoxLayout()
-        right.setSpacing(6)
-        right.addLayout(self._build_capture_buttons())
-        # 保存成功提示音(默认不开)— 勾选框带白色轮廓,深色背景下醒目
-        self.cb_sound = QCheckBox("质量通过提示音（可拍下一张）")
-        self.cb_sound.setChecked(False)
-        self.cb_sound.setToolTip("质量检查通过后提示可以切换姿势；图片继续后台保存")
-        self.cb_sound.setStyleSheet(
-            "QCheckBox::indicator {"
-            "  width: 15px; height: 15px;"
-            "  border: 2px solid #ffffff;"
-            "  border-radius: 3px;"
-            "  background: transparent;"
-            "}"
-            "QCheckBox::indicator:checked {"
-            "  background: #4caf50;"           # 勾上后绿色填充
-            "  border: 2px solid #ffffff;"
-            "}"
-        )
-        right.addWidget(self.cb_sound)
-        # 参数页用 tab 自带滚动,这里 stretch=1 让它吃掉竖向空间
-        right.addWidget(self._build_param_tabs(), stretch=1)
-
-        right_widget = QWidget()
-        right_widget.setLayout(right)
-        right_scroll = self._wrap_scroll(right_widget)
-
-        root.addWidget(left_scroll)
-        root.addWidget(self.view, stretch=1)
-        root.addWidget(right_scroll)
-        self._capture_splitter.addWidget(top)
-        self.gallery = PhotoGallery(self.pipeline, self)
+        outer.setSpacing(0)
+        self._capture_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._capture_splitter.setChildrenCollapsible(False)
+        self._capture_splitter.setHandleWidth(2)
+        self._gallery_resized = False
+        self._capture_splitter.splitterMoved.connect(self._remember_gallery_width)
+        self.gallery = PhotoGallery(self.pipeline, host)
+        self.gallery.mode = self.mode
         self.gallery.retry_requested.connect(self.pipeline.retry)
-        self._capture_splitter.addWidget(self.gallery)
-        self._capture_splitter.setStretchFactor(0, 1)
-        self._capture_splitter.setStretchFactor(1, 0)
-        self._capture_splitter.setSizes([610, 190])
+        # 折叠时让照片栏按钮靠上，余下高度交给容器，避免限制整个分割器。
+        gallery_host = QWidget()
+        holder = QVBoxLayout(gallery_host)
+        holder.setContentsMargins(0, 0, 0, 0)
+        holder.setSpacing(0)
+        holder.addWidget(self.gallery, 1)
+        holder.addStretch(0)
+        self._capture_splitter.addWidget(gallery_host)
+        self._capture_splitter.addWidget(self._build_stage())
+        self._capture_splitter.setStretchFactor(0, 0)
+        self._capture_splitter.setStretchFactor(1, 1)
+        outer.addWidget(self._capture_splitter, 1)
+
+        if self.mode == "wheat":
+            panel = SpikePanel(title="麦穗工作流", sides=WHEAT_SIDES, default_reps=self.reps)
+        else:
+            panel = SpikePanel(title="籽粒工作流", sides=GRAIN_SIDES, default_reps=self.reps)
+        self.spike_panel = panel
+        panel.set_prefix_clearer(self._clear_prefix_after_workflow)
+        panel.set_disk_checker(self._spike_file_exists)
+        panel.set_precheck(self._spike_precheck)
+        panel.start_requested.connect(self._on_workflow_start_requested)
+        panel.workflow_state_changed.connect(self._on_workflow_state_changed)
+        panel.workflow_completed.connect(self._on_workflow_completed)
+
+        self.rail = QWidget()
+        self.rail.setObjectName("rail")
+        right = QVBoxLayout(self.rail)
+        right.setContentsMargins(0, 0, 0, 0)
+        right.setSpacing(0)
+        self._pages = QStackedWidget()
+        self._pages.setObjectName("pages")
+        self.task_scroll = self._wrap_scroll(self._build_task())
+        self._pages.addWidget(self.task_scroll)
+        self.param_tabs = self._build_param_tabs()
+        self._pages.addWidget(self.param_tabs)
+        right.addWidget(self._pages, 1)
+        self.shutter_area = self._build_shutter()
+        right.addLayout(self.shutter_area)
+        outer.addWidget(self.rail)
+        self.settings_button.toggled.connect(self._show_settings)
+        self.view.device_requested.connect(self._show_devices)
+
+        self.le_prefix.textChanged.connect(panel.request_refresh)
+        self.cb_format.currentIndexChanged.connect(panel.request_refresh)
         self.le_prefix.editingFinished.connect(self._sync_gallery_context)
         self.cb_format.currentTextChanged.connect(self._format_changed)
 
+    def _remember_gallery_width(self, *_):
+        self._gallery_resized = True
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        if not self.classic:
+            self._size_rail(event.size())
+
+    def _size_rail(self, size):
+        width = size.width()
+        rail = max(340, min(420, round(width * .252)))
+        self.rail.setFixedWidth(rail)
+        height = size.height()
+        self.shutter_area.setContentsMargins(18, 36 if height < 520 else 10, 18, 18)
+        layout = self.task_scroll.widget().layout()
+        layout.setSpacing(5 if height < 620 else 7 if height < 730 else 13)
+        layout.setContentsMargins(17 if height < 730 else 19, 8 if height < 730 else 14, 18, 6)
+        if not self._gallery_resized and not self.gallery.list.isHidden():
+            gallery = max(204, min(318, round(width * .174)))
+            self._capture_splitter.setSizes([gallery, max(1, width - rail - gallery - 2)])
+
+    def _build_stage(self) -> QWidget:
+        stage = QWidget()
+        stage.setObjectName("stage")
+        inner = QVBoxLayout(stage)
+        inner.setContentsMargins(14, 9, 14, 14)
+        inner.setSpacing(8)
+        self.view = ImageView()
+        self.view.setAccessibleName("拍摄预览")
+        self.view.setAccessibleDescription("用滚轮缩放，拖动平移，双击切换完整画面和实际像素。")
+        bar = QHBoxLayout()
+        bar.setSpacing(5)
+        self.live_mark = glyph("live", MUTED, 17)
+        self.live_status = FittingLabel("未连接相机", "file")
+        self.live_status.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        bar.addWidget(self.live_mark)
+        bar.addWidget(self.live_status)
+        bar.addStretch(1)
+        self.btn_stream = button("连续采集", tip="开始或停止实时预览，停止后将暂停自动识别")
+        self.btn_single = button("单次采集", role="secondary", tip="获取一帧画面用于预览，不保存照片")
+        self.zoom_percent = label("—", "file")
+        self.zoom_percent.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.zoom_percent.setMinimumWidth(43)
+        self.view.zoom_changed.connect(self.zoom_percent.setText)
+        self.fit_button = button("", symbol="fit", role="tool", tip="适应窗口，显示完整画面")
+        self.actual_button = button("1:1", role="tool", tip="实际像素，双击画面也可切换")
+        self.fit_button.clicked.connect(self.view.fit_to_window)
+        self.actual_button.clicked.connect(self.view.zoom_actual)
+        self.settings_button = button("相机设置", symbol="settings", tip="相机参数、图像处理与设备连接")
+        self.settings_button.setCheckable(True)
+        bar.addWidget(self.btn_stream)
+        bar.addSpacing(9)
+        bar.addWidget(self.zoom_percent)
+        bar.addWidget(self.fit_button)
+        bar.addWidget(self.actual_button)
+        bar.addSpacing(8)
+        bar.addWidget(self.settings_button)
+        inner.addLayout(bar)
+        inner.addWidget(self.view, 1)
+        return stage
+
+    def _show_settings(self, checked):
+        self._pages.setCurrentIndex(int(checked))
+        text = "返回拍摄" if checked else "相机设置"
+        self.settings_button.setText(text)
+        self.settings_button.setAccessibleName(text)
+        set_symbol(self.settings_button, "close" if checked else "settings", INK, 17)
+        self.settings_button.setToolTip("显示挂牌与拍摄进度" if checked else "相机参数、图像处理与设备连接")
+        if not checked:
+            self.view.setFocus()
+
+    def _show_devices(self):
+        self.settings_button.setChecked(True)
+        self.param_tabs.setCurrentIndex(2)
+        self.lst_devices.setFocus()
+
+    def _build_shutter(self) -> QVBoxLayout:
+        # 与右栏在同一次布局中计算，避免提示换行或小窗口改边距时快门短暂跳动。
+        stack = QVBoxLayout()
+        stack.setContentsMargins(18, 10, 18, 18)
+        stack.setSpacing(10)
+        self.banner = CaptureStatus(self.rail)
+        self.manual_hint = CaptureStatus(self.rail)
+        stack.addWidget(self.banner)
+        stack.addWidget(self.manual_hint)
+        self.btn_snap = button("抓拍", symbol="camera", role="primary", color=ON_PRIMARY, size=24,
+                               tip="按一次空格或单击抓拍，拍摄当前位置")
+        self.btn_snap.setObjectName("shutter")
+        self.btn_snap.setFixedHeight(56)
+        key = QLabel("空格", self.btn_snap)
+        key.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        themed(key, f"color:white; border:1px solid {KEY_EDGE}; border-radius:4px;"
+                          "font-size:12px; padding:1px 6px;")
+        key.setFixedSize(42, 24)
+        key.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        cap = QHBoxLayout(self.btn_snap)
+        cap.setContentsMargins(0, 0, 16, 0)
+        cap.addStretch()
+        cap.addWidget(key)
+        self.space_key = key
+        self.btn_snap.setAccessibleDescription("每次空格拍一张，正在输入或弹出对话框时不可用。")
+        stack.addWidget(self.btn_snap)
+        self.btn_snap.setEnabled(False)
+        key.hide()
+        return stack
+
+    def _build_task(self) -> QWidget:
+        content = QWidget()
+        body = QVBoxLayout(content)
+        body.setContentsMargins(19, 14, 19, 8)
+        body.setSpacing(13)
+        heading = QHBoxLayout()
+        heading.addWidget(label("拍摄任务", "section"), 1)
+        heading.addWidget(self.spike_panel.btn_reset)
+        body.addLayout(heading)
+        choice = QWidget()
+        choice.setObjectName("choice")
+        row = QHBoxLayout(choice)
+        row.setContentsMargins(3, 3, 3, 3)
+        row.setSpacing(2)
+        self.btn_prefix_manual = button("手输挂牌", symbol="edit", role="segment")
+        self.btn_prefix_qr = button("扫码识别", symbol="qr", role="segment")
+        self.prefix_source_group = QButtonGroup(self.btn_prefix_manual)
+        self.prefix_source_group.setExclusive(True)
+        for item in (self.btn_prefix_qr, self.btn_prefix_manual):
+            item.setCheckable(True)
+            self.prefix_source_group.addButton(item)
+            row.addWidget(item, 1)
+        self.btn_prefix_manual.setChecked(True)
+        body.addWidget(choice)
+        self.manual_entry = QWidget()
+        entry = QHBoxLayout(self.manual_entry)
+        entry.setContentsMargins(0, 0, 0, 0)
+        self.le_prefix = QLineEdit()
+        self.le_prefix.setAccessibleName("挂牌编号")
+        self.le_prefix.setPlaceholderText("输入挂牌编号，回车开始")
+        self.le_prefix.setToolTip("如 PCJ1。回车与点击开始相同，核对挂牌后才可抓拍。")
+        self.le_prefix.returnPressed.connect(self.spike_panel.btn_start.click)
+        entry.addWidget(self.le_prefix, 1)
+        entry.addWidget(self.spike_panel.btn_start)
+        body.addWidget(self.manual_entry)
+
+        keys = QHBoxLayout()
+        self.lbl_bearer_key = label("Bearer 密钥")
+        self.le_bearer_key = QLineEdit()
+        self.le_bearer_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.le_bearer_key.setPlaceholderText("仅本次运行有效")
+        self.lbl_bearer_key.setBuddy(self.le_bearer_key)
+        self.le_bearer_key.editingFinished.connect(self._register_progress_key)
+        keys.addWidget(self.lbl_bearer_key)
+        keys.addWidget(self.le_bearer_key, 1)
+        body.addLayout(keys)
+
+        # 年份和地点跟随挂牌解析，保留原有缓存、填充和查询接口。
+        self.sp_planting_year = QSpinBox(content)
+        self.sp_planting_year.setRange(1900, 2200)
+        self.sp_planting_year.setValue(datetime.now().year)
+        self.sp_planting_year.hide()
+        self.cb_planting_location = QComboBox(content)
+        self.cb_planting_location.setEditable(True)
+        self.cb_planting_location.hide()
+        if self.reporter:
+            recent = self.reporter.outbox.get('scope_' + self.mode, {})
+            self.sp_planting_year.setValue(recent.get('year', datetime.now().year))
+            self.cb_planting_location.setEditText(recent.get('location', ''))
+        self.sp_planting_year.valueChanged.connect(self._refresh_source_options)
+        self.sp_repeat = self.cb_side = None
+
+        self.material_area = meta = QWidget()
+        meta.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        identity = QVBoxLayout(meta)
+        identity.setContentsMargins(0, 0, 0, 0)
+        identity.setSpacing(5)
+        self.material_name = FittingLabel("", "code", middle=True)
+        self.material_row = FittingLabel("", "name", middle=True)
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        self.material_row.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.material_row.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        self.material_row.setMaximumWidth(150)
+        self.material_row.setMinimumWidth(72)
+        self.material_name.hide()
+        self.material_row.hide()
+        header.addWidget(self.material_name, 1)
+        header.addWidget(self.material_row)
+        identity.addLayout(header)
+        self.lbl_planting_info = WrappingLabel("请扫码或输入挂牌号，联网确认田间行后开始。", "muted")
+        self.material_info = InfoButton("材料详情")
+        codes = QHBoxLayout()
+        codes.setSpacing(6)
+        codes.addWidget(self.lbl_planting_info, 1)
+        codes.addWidget(self.material_info)
+        identity.addLayout(codes)
+        body.addWidget(meta)
+        body.addWidget(rule())
+        body.addWidget(self.spike_panel)
+        body.addWidget(rule())
+
+        output = QHBoxLayout()
+        output.addWidget(label("照片保存", "section"), 1)
+        self.cb_format = ChoiceBox()
+        self.cb_format.addItems(["PNG", "JPG", "TIFF"])
+        self.cb_format.setCurrentText(self._preferred_format)
+        self.cb_format.setAccessibleName("文件格式")
+        self.cb_format.setMinimumWidth(85)
+        output.addWidget(self.cb_format)
+        body.addLayout(output)
+        folder = QHBoxLayout()
+        folder.setSpacing(7)
+        folder.addWidget(glyph("folder", MUTED, 17))
+        self.lbl_save_dir = FittingLabel("未设置保存目录", "file", middle=True)
+        self.btn_choose_dir = button("选择目录", role="link", tip="设置本页照片的保存根目录")
+        folder.addWidget(self.lbl_save_dir, 1)
+        folder.addWidget(self.btn_choose_dir)
+        body.addLayout(folder)
+        self.cb_sound = QCheckBox("质量通过后提示音")
+        self.cb_sound.setToolTip("听到提示后可以切换姿势，照片仍在后台保存。")
+        body.addWidget(self.cb_sound)
+        body.addStretch(1)
+        self.sync_section = QWidget()
+        section = QVBoxLayout(self.sync_section)
+        section.setContentsMargins(0, 0, 0, 0)
+        section.addWidget(rule())
+        sync = QHBoxLayout()
+        sync.setSpacing(6)
+        self.lbl_sync = WrappingLabel("拍照统计已就绪", "muted")
+        self.btn_sync_retry = button("补传记录", role="link")
+        self.btn_sync_retry.clicked.connect(self._retry_progress_sync)
+        sync.addWidget(self.lbl_sync, 1)
+        sync.addWidget(self.btn_sync_retry)
+        section.addLayout(sync)
+        body.addWidget(self.sync_section)
+        self.sync_section.hide()
+        return content
+
     @staticmethod
     def _wrap_scroll(inner: QWidget) -> QScrollArea:
-        """把控制栏包进竖向滚动区:放不下就滚动,保证所有控件/按键都能显示完整。
-        为系统字体及滚动条预留宽度，超长设备信息允许横向滚动。"""
+        """右栏仅在高度不足时纵向滚动，快门和当前操作提示独立常驻。"""
         sa = QScrollArea()
-        sa.setWidget(inner)
+        # 未访问过的设置页也以能容纳数值输入框的宽度初始化。
+        sa.setMinimumWidth(324)
         sa.setWidgetResizable(True)
-        sa.setFixedWidth(334)
-        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        sa.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         sa.setFrameShape(QFrame.Shape.NoFrame)
+        sa.setWidget(inner)
         return sa
 
     def _build_device_ops_group(self) -> QGroupBox:
@@ -596,119 +865,11 @@ class CaptureWidget(QWidget):
             lay.addWidget(b)
         return gb
 
-    def _build_filename_group(self) -> QGroupBox:
-        gb = QGroupBox("田间行采集")
-        lay = QGridLayout(gb)
-        lay.setContentsMargins(8, 8, 8, 8)
-        lay.setVerticalSpacing(6)
-
-        row = 0
-        lay.addWidget(QLabel("挂牌来源:"), row, 0, 1, 3)
-        source_buttons = QHBoxLayout()
-        source_buttons.setSpacing(4)
-        self.btn_prefix_manual = QPushButton("手输挂牌号")
-        self.btn_prefix_qr = QPushButton("识别标签二维码")
-        self.btn_prefix_manual.setCheckable(True)
-        self.btn_prefix_qr.setCheckable(True)
-        source_style = (
-            "QPushButton:checked {"
-            " background-color: #f29429; color: #1a1a1a;"
-            " border: 1px solid #ffb45e; font-weight: 600;"
-            "}"
-        )
-        self.btn_prefix_manual.setStyleSheet(source_style)
-        self.btn_prefix_qr.setStyleSheet(source_style)
-        self.btn_prefix_manual.setChecked(True)
-        self.prefix_source_group = QButtonGroup(self)
-        self.prefix_source_group.setExclusive(True)
-        self.prefix_source_group.addButton(self.btn_prefix_manual)
-        self.prefix_source_group.addButton(self.btn_prefix_qr)
-        source_buttons.addWidget(self.btn_prefix_manual)
-        source_buttons.addWidget(self.btn_prefix_qr)
-        row += 1
-        lay.addLayout(source_buttons, row, 0, 1, 3)
-
-        row += 1
-        # 麦穗/籽粒都用工作流接管命名,前缀统一叫"品种前缀"
-        lay.addWidget(QLabel("挂牌编号:"), row, 0)
-        self.le_prefix = QLineEdit()
-        self.le_prefix.setPlaceholderText("如 PCJ1")
-        lay.addWidget(self.le_prefix, row, 1, 1, 2)
-        row += 1
-        self.lbl_planting_info = QLabel("请扫码或输入挂牌号，联网确认田间行后开始。")
-        self.lbl_planting_info.setTextFormat(Qt.TextFormat.PlainText)
-        self.lbl_planting_info.setWordWrap(True)
-        self.lbl_planting_info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        lay.addWidget(self.lbl_planting_info, row, 0, 1, 3)
-
-        row += 1
-        self.lbl_bearer_key = QLabel("Bearer 密钥:")
-        lay.addWidget(self.lbl_bearer_key, row, 0)
-        self.le_bearer_key = QLineEdit()
-        self.le_bearer_key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.le_bearer_key.setPlaceholderText("仅保存在本次运行内存中")
-        lay.addWidget(self.le_bearer_key, row, 1, 1, 2)
-        row += 1
-        lay.addWidget(QLabel("种植年份 / 地点:"), row, 0, 1, 3)
-        row += 1
-        self.sp_planting_year = QSpinBox()
-        self.sp_planting_year.setRange(1900, 2200)
-        self.sp_planting_year.setValue(datetime.now().year)
-        self.cb_planting_location = QComboBox()
-        self.cb_planting_location.setEditable(True)
-        self.cb_planting_location.setMinimumContentsLength(5)
-        self.cb_planting_location.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        source_fields = QHBoxLayout()
-        source_fields.addWidget(self.sp_planting_year)
-        source_fields.addWidget(self.cb_planting_location, stretch=1)
-        lay.addLayout(source_fields, row, 0, 1, 3)
-        if self.reporter:
-            recent = self.reporter.outbox.get('scope_' + self.mode, {})
-            self.sp_planting_year.setValue(recent.get('year', datetime.now().year))
-            self.cb_planting_location.setEditText(recent.get('location', ''))
-        self.sp_planting_year.valueChanged.connect(self._refresh_source_options)
-        row += 1
-        self.lbl_sync = QLabel("拍照统计：准备就绪")
-        self.lbl_sync.setTextFormat(Qt.TextFormat.PlainText)
-        self.lbl_sync.setWordWrap(True)
-        self.lbl_sync.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        lay.addWidget(self.lbl_sync, row, 0, 1, 3)
-        row += 1
-        self.btn_sync_retry = QPushButton("重试同步")
-        self.btn_sync_retry.clicked.connect(self._retry_progress_sync)
-        self.le_bearer_key.editingFinished.connect(self._register_progress_key)
-        lay.addWidget(self.btn_sync_retry, row, 1, 1, 2)
-
-        # 重复序号和"正/侧"由工作流接管,这里不再展示;两者均为 None
-        self.sp_repeat = None  # type: ignore
-        self.cb_side = None    # type: ignore
-
-        row += 1
-        lay.addWidget(QLabel("文件格式:"), row, 0)
-        self.cb_format = QComboBox()
-        self.cb_format.addItems(["PNG", "JPG", "TIFF"])
-        self.cb_format.setCurrentText(self._preferred_format)
-        lay.addWidget(self.cb_format, row, 1, 1, 2)
-
-        row += 1
-        lay.addWidget(QLabel("保存路径:"), row, 0)
-        self.lbl_save_dir = QLabel("(未设置)")
-        self.lbl_save_dir.setWordWrap(True)
-        # Windows 路径的长片段不能成为整列的最小宽度。
-        self.lbl_save_dir.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.lbl_save_dir.setStyleSheet("color: #777; font-style: italic;")
-        lay.addWidget(self.lbl_save_dir, row, 1, 1, 2)
-
-        row += 1
-        self.btn_choose_dir = QPushButton("更换路径")
-        lay.addWidget(self.btn_choose_dir, row, 1, 1, 2)
-
-        return gb
-
     def _build_device_list_group(self) -> QGroupBox:
         gb = QGroupBox("设备列表")
         lay = QVBoxLayout(gb)
         self.lst_devices = QListWidget()
+        self.lst_devices.setAccessibleName("可用相机")
         lay.addWidget(self.lst_devices)
         return gb
 
@@ -722,24 +883,37 @@ class CaptureWidget(QWidget):
         self.lbl_serial = QLabel("SN: -")
         for lab in (self.lbl_model, self.lbl_transport,
                     self.lbl_manufacturer, self.lbl_serial):
-            lab.setStyleSheet("font-size: 11px;")
+            lab.setObjectName("muted")
+            lab.setTextFormat(Qt.TextFormat.PlainText)
+            lab.setWordWrap(True)
+            lab.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             lay.addWidget(lab)
         return gb
 
-    def _build_capture_buttons(self) -> QHBoxLayout:
-        lay = QHBoxLayout()
-        self.btn_stream = QPushButton("连续采集")
-        self.btn_single = QPushButton("单次采集")
-        self.btn_snap = QPushButton("抓拍")
-        for b in (self.btn_stream, self.btn_single, self.btn_snap):
-            b.setMinimumHeight(36)
-            lay.addWidget(b)
-        return lay
-
     def _build_param_tabs(self) -> QTabWidget:
         tabs = QTabWidget()
-        tabs.addTab(self._build_camera_param_tab(), "相机参数")
-        tabs.addTab(self._build_image_process_tab(), "图像处理")
+        for page, title in ((self._build_camera_param_tab(), "相机参数"),
+                            (self._build_image_process_tab(), "图像处理")):
+            grid = page.layout()
+            for row in range(grid.rowCount()):
+                key = grid.itemAtPosition(row, 0)
+                field = grid.itemAtPosition(row, 1)
+                if (key and field and isinstance(key.widget(), QLabel)
+                        and isinstance(field.widget(), (QAbstractSpinBox, QComboBox))):
+                    key.widget().setBuddy(field.widget())
+                    field.widget().setAccessibleName(key.widget().text().rstrip(":"))
+            tabs.addTab(self._wrap_scroll(page), title)
+        devices = QWidget()
+        layout = QVBoxLayout(devices)
+        layout.setContentsMargins(12, 16, 12, 12)
+        layout.setSpacing(12)
+        layout.addWidget(self._build_device_ops_group())
+        device_list = self._build_device_list_group()
+        device_list.setMinimumHeight(125)
+        layout.addWidget(device_list, 1)
+        layout.addWidget(self._build_device_info_group())
+        layout.addWidget(self.btn_single)
+        tabs.addTab(self._wrap_scroll(devices), "设备")
         return tabs
 
     def _build_camera_param_tab(self) -> QWidget:
@@ -750,7 +924,7 @@ class CaptureWidget(QWidget):
 
         r = 0
         lay.addWidget(QLabel("曝光时间(μs):"), r, 0)
-        self.sp_exposure = QDoubleSpinBox()
+        self.sp_exposure = DecimalBox()
         self.sp_exposure.setRange(1.0, 10_000_000.0)
         self.sp_exposure.setDecimals(2)
         self.sp_exposure.setValue(8000.0)
@@ -759,7 +933,7 @@ class CaptureWidget(QWidget):
 
         r += 1
         lay.addWidget(QLabel("增益:"), r, 0)
-        self.sp_gain = QDoubleSpinBox()
+        self.sp_gain = DecimalBox()
         self.sp_gain.setRange(0.0, 30.0)
         self.sp_gain.setDecimals(2)
         self.sp_gain.setValue(0.0)  # 默认增益 0,连相机后会强制写回相机
@@ -768,7 +942,7 @@ class CaptureWidget(QWidget):
 
         r += 1
         lay.addWidget(QLabel("白平衡模式:"), r, 0)
-        self.cb_wb = QComboBox()
+        self.cb_wb = ChoiceBox()
         # data 用枚举字符串,避数值依赖
         self.cb_wb.addItem("手动 (Off)", "Off")
         self.cb_wb.addItem("自动连续 (Continuous)", "Continuous")
@@ -791,13 +965,15 @@ class CaptureWidget(QWidget):
 
         r += 1
         self.lbl_wb_preset = QLabel("白平衡来源: —")
-        self.lbl_wb_preset.setStyleSheet("color: #888; font-size: 11px;")
+        self.lbl_wb_preset.setWordWrap(True)
+        self.lbl_wb_preset.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        themed(self.lbl_wb_preset, f"color: {MUTED}; font-size: 12px;")
         lay.addWidget(self.lbl_wb_preset, r, 0, 1, 3)
 
         r += 1
         # 手动 R/G/B 增益(整数节点,典型 0-4095,1024 ≈ unity)
         lay.addWidget(QLabel("R 增益:"), r, 0)
-        self.sp_wb_r = QSpinBox()
+        self.sp_wb_r = IntegerBox()
         self.sp_wb_r.setRange(0, 4095)
         self.sp_wb_r.setSingleStep(16)
         self.sp_wb_r.setKeyboardTracking(False)
@@ -805,7 +981,7 @@ class CaptureWidget(QWidget):
 
         r += 1
         lay.addWidget(QLabel("G 增益:"), r, 0)
-        self.sp_wb_g = QSpinBox()
+        self.sp_wb_g = IntegerBox()
         self.sp_wb_g.setRange(0, 4095)
         self.sp_wb_g.setSingleStep(16)
         self.sp_wb_g.setKeyboardTracking(False)
@@ -813,7 +989,7 @@ class CaptureWidget(QWidget):
 
         r += 1
         lay.addWidget(QLabel("B 增益:"), r, 0)
-        self.sp_wb_b = QSpinBox()
+        self.sp_wb_b = IntegerBox()
         self.sp_wb_b.setRange(0, 4095)
         self.sp_wb_b.setSingleStep(16)
         self.sp_wb_b.setKeyboardTracking(False)
@@ -821,7 +997,7 @@ class CaptureWidget(QWidget):
 
         r += 1
         lay.addWidget(QLabel("图像旋转角度:"), r, 0)
-        self.cb_rotate = QComboBox()
+        self.cb_rotate = ChoiceBox()
         for d in (0, 90, 180, 270):
             self.cb_rotate.addItem(f"{d}°", d)
         self.cb_rotate.setCurrentIndex(self.cb_rotate.findData(180))
@@ -844,7 +1020,7 @@ class CaptureWidget(QWidget):
 
         r = 0
         lay.addWidget(QLabel("亮度:"), r, 0)
-        self.sp_brightness = QSpinBox()
+        self.sp_brightness = IntegerBox()
         self.sp_brightness.setRange(0, 4095)
         self.sp_brightness.setValue(50)
         self.sp_brightness.setKeyboardTracking(False)
@@ -853,7 +1029,7 @@ class CaptureWidget(QWidget):
 
         r += 1
         lay.addWidget(QLabel("Gamma:"), r, 0)
-        self.sp_gamma = QDoubleSpinBox()
+        self.sp_gamma = DecimalBox()
         self.sp_gamma.setRange(0.0, 4.0)
         self.sp_gamma.setDecimals(2)
         self.sp_gamma.setValue(1.0)
@@ -863,7 +1039,7 @@ class CaptureWidget(QWidget):
 
         r += 1
         lay.addWidget(QLabel("色度:"), r, 0)
-        self.sp_saturation = QSpinBox()
+        self.sp_saturation = IntegerBox()
         self.sp_saturation.setRange(0, 4095)
         self.sp_saturation.setValue(128)
         self.sp_saturation.setKeyboardTracking(False)
@@ -872,7 +1048,7 @@ class CaptureWidget(QWidget):
 
         r += 1
         lay.addWidget(QLabel("对比度:"), r, 0)
-        self.sp_contrast = QSpinBox()
+        self.sp_contrast = IntegerBox()
         self.sp_contrast.setRange(0, 4095)
         self.sp_contrast.setValue(50)
         self.sp_contrast.setKeyboardTracking(False)
@@ -881,7 +1057,7 @@ class CaptureWidget(QWidget):
 
         r += 1
         lay.addWidget(QLabel("锐度:"), r, 0)
-        self.sp_sharpness = QSpinBox()
+        self.sp_sharpness = IntegerBox()
         self.sp_sharpness.setRange(0, 4095)
         self.sp_sharpness.setValue(0)
         self.sp_sharpness.setKeyboardTracking(False)
@@ -905,7 +1081,7 @@ class CaptureWidget(QWidget):
         # ---- 平场校正(FFC) ----
         r += 1
         sep = QLabel("光场校正(去暗角)")
-        sep.setStyleSheet("color: #c8c8c8; font-weight: 500; margin-top: 8px;")
+        themed(sep, f"color: {INK}; font-weight: 500; margin-top: 8px;")
         lay.addWidget(sep, r, 0, 1, 2)
 
         r += 1
@@ -942,13 +1118,13 @@ class CaptureWidget(QWidget):
 
         r += 1
         self.lbl_ffc_status = QLabel("校正状态: 未采集参考")
-        self.lbl_ffc_status.setStyleSheet("color: #888; font-size: 11px;")
+        themed(self.lbl_ffc_status, f"color: {MUTED}; font-size: 12px;")
         lay.addWidget(self.lbl_ffc_status, r, 0, 1, 2)
 
         # ---- 图像质量(BRISQUE)----
         r += 1
         sep2 = QLabel("图像质量(BRISQUE)")
-        sep2.setStyleSheet("color: #c8c8c8; font-weight: 500; margin-top: 8px;")
+        themed(sep2, f"color: {INK}; font-weight: 500; margin-top: 8px;")
         lay.addWidget(sep2, r, 0, 1, 2)
 
         r += 1
@@ -958,7 +1134,7 @@ class CaptureWidget(QWidget):
 
         r += 1
         lay.addWidget(QLabel("不合格阈值:"), r, 0)
-        self.sp_brisque_threshold = QDoubleSpinBox()
+        self.sp_brisque_threshold = DecimalBox()
         self.sp_brisque_threshold.setRange(1.0, 100.0)
         self.sp_brisque_threshold.setDecimals(1)
         self.sp_brisque_threshold.setSingleStep(1.0)
@@ -972,7 +1148,7 @@ class CaptureWidget(QWidget):
 
         r += 1
         self.lbl_brisque_stats = QLabel(f"最近 0 张 | 阈值 {DEFAULT_THRESHOLD:.0f}")
-        self.lbl_brisque_stats.setStyleSheet("color: #aaa; font-size: 11px;")
+        themed(self.lbl_brisque_stats, f"color: {MUTED}; font-size: 12px;")
         lay.addWidget(self.lbl_brisque_stats, r, 0, 1, 2)
 
         r += 1
@@ -980,9 +1156,13 @@ class CaptureWidget(QWidget):
             "评分原理:BRISQUE 越低越好(0=最佳,超过阈值不合格)\n"
             "日志: logs/capture_log.csv"
         )
-        self.lbl_brisque_hint.setStyleSheet("color: #777; font-size: 10px;")
+        themed(self.lbl_brisque_hint, f"color: {MUTED}; font-size: 12px;")
         self.lbl_brisque_hint.setWordWrap(True)
         lay.addWidget(self.lbl_brisque_hint, r, 0, 1, 2)
+        for report in (self.lbl_ffc_status, self.lbl_brisque_last, self.lbl_brisque_stats,
+                       self.lbl_brisque_hint, self.lbl_pixel):
+            report.setWordWrap(True)
+            report.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
         r += 1
         lay.setRowStretch(r, 1)
@@ -991,6 +1171,9 @@ class CaptureWidget(QWidget):
     # ============================== 信号绑定 ==============================
 
     def _bind_signals(self) -> None:
+        self.gallery.target = self.reps
+        self.gallery.viewer.retake_control.tab = self
+        self.spike_panel.edit_reps.clicked.connect(self._edit_reps)
         self.btn_refresh.clicked.connect(self.refresh_devices)
         self.btn_connect.clicked.connect(self.connect_device)
         self.btn_disconnect.clicked.connect(self.disconnect_device)
@@ -1056,12 +1239,6 @@ class CaptureWidget(QWidget):
         self.sp_sharpness.editingFinished.connect(
             lambda: self._safe_set_int("Sharpness", self.sp_sharpness.value())
         )
-
-        # 空格由 AutoCapture 的按键过滤器处理，长按与弹窗不能重复触发。
-        # Esc 释放任何输入控件的焦点(让 editingFinished 触发)
-        sc_esc = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
-        sc_esc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        sc_esc.activated.connect(self._clear_input_focus)
 
     # ============================== 品种名来源 ==============================
 
@@ -1143,6 +1320,10 @@ class CaptureWidget(QWidget):
         self.btn_prefix_manual.setEnabled(not locked)
         self.btn_prefix_qr.setEnabled(not locked)
         self.le_prefix.setEnabled(not locked and not qr_mode)
+        if not self.classic:
+            self.manual_entry.setVisible(not qr_mode and not self.spike_panel.workflow.active)
+            if qr_mode:
+                self.manual_hint.hide()
         personal = not self._device and not self._offline
         self.lbl_bearer_key.setVisible(bool(personal))
         self.le_bearer_key.setVisible(bool(personal))
@@ -1154,6 +1335,7 @@ class CaptureWidget(QWidget):
     def _set_qr_request_pending(self, pending: bool) -> None:
         self._qr_request_pending = bool(pending)
         if not pending:
+            self.auto.reopening = None
             self._qr_timeout_timer.stop()
             self._qr_timeout_request_id = None
         if self.spike_panel is not None:
@@ -1452,6 +1634,27 @@ class CaptureWidget(QWidget):
         size = snapshot.bgr.nbytes if snapshot is not None else 5120 * 5120 * 3
         return size * (4 if self.correction.enabled and self.cb_save_raw.isChecked() else 3)
 
+    def _edit_reps(self):
+        repetitions.edit_reps(self)
+
+    def _restore_capture_focus(self):
+        """对话框关闭后归还键盘焦点，仅在应用仍在前台时激活采集窗口。"""
+        if (self._closing or self._shutting_down or not self.isVisible()
+                or self.gallery.viewer.isVisible() or QApplication.activePopupWidget()
+                or QApplication.activeModalWidget()):
+            return
+        # Qt 有时仍把刚关闭的本页对话框作为活动窗口，直至下一轮窗口激活事件。
+        active = QApplication.activeWindow()
+        if (active is not None and active is not self.window()
+                and (active.isVisible() or (active is not self.gallery.viewer and active.parentWidget() is not self))):
+            return
+        if QApplication.applicationState() == Qt.ApplicationState.ApplicationActive:
+            self.window().activateWindow()
+        if not self.auto.enabled and not self.spike_panel.workflow.active and not self._qr_request_pending:
+            self.le_prefix.setFocus()
+        else:
+            self.view.setFocus()
+
     def _sync_gallery_context(self) -> None:
         panel = self.spike_panel
         wf = panel.workflow if panel else None
@@ -1471,24 +1674,84 @@ class CaptureWidget(QWidget):
         has_step = bool(wf and wf.active and self._qr_info and self._active_field_tag_code and wf.current_step() is not None)
         self.btn_snap.setEnabled(self.camera.is_connected() and not self._snap_in_flight
                                  and not self._closing and can_take and has_step and self.auto.allowed())
-        self.btn_snap.setText("抓拍" if can_take else "保存失败，请重试" if self.pipeline.has_failures
-                             else "后台保存中，请稍候")
+        if self.classic:
+            caption = "抓拍" if can_take else "保存失败，请重试" if self.pipeline.has_failures else "后台保存中，请稍候"
+        else:
+            caption = "抓拍" if can_take else "暂停抓拍" if self.pipeline.has_failures else "后台保存中"
+        if wf and wf.single_retake and self.btn_snap.isEnabled():
+            caption = "确认重拍"
+        if self.btn_snap.text() != caption:
+            self.btn_snap.setText(caption)
+            self.btn_snap.setAccessibleName(caption)
+        if not self.classic:
+            self.space_key.setVisible(self.btn_snap.isEnabled())
+            self._update_manual_hint(wf, can_take)
         pending = self._pending()
         if panel:
             panel.set_capture_busy(pending)
-            current = wf.current_step() if wf.active else None
+            panel.edit_reps.setEnabled(repetitions.can_edit(self))
+            self.gallery.viewer.retake_control.refresh()
+            if not self.classic:
+                panel.set_shutter_ready(self.btn_snap.isEnabled())
+            current = wf.current_step() if wf.active and (self.classic or self.btn_snap.isEnabled()) else None
             next_current = (current.rep, current.side) if current else (None, '')
             if next_current != self.gallery.current:
                 self.gallery.current = next_current
                 self.gallery.list.viewport().update()
+                if current and self.gallery._follow and wf.total > repetitions.DEFAULTS[self.mode]:
+                    self.gallery.locate_current()
         if self._stream:
             self._stream.set_saving(self.pipeline.pending_count > 0)
         # 固定一轮的保存位置和格式，防止断点续拍检查与在途任务不一致。
         self.btn_choose_dir.setEnabled(not self.tag_locked())
+        if not self.classic:
+            directory_action = "更换目录" if self._save_dir else "选择目录"
+            if self.btn_choose_dir.text() != directory_action:
+                self.btn_choose_dir.setText(directory_action)
+                self.btn_choose_dir.setAccessibleName(directory_action)
         self.cb_format.setEnabled(not self.tag_locked())
 
+    def _save_failure_detail(self):
+        for entry in self.gallery.entries.values():
+            if entry.state == "failed":
+                reason = entry.message or "写入失败"
+                return f"{entry.label}  {reason}\n请在左侧点「重试保存」，成功后再换料。"
+        return "请回到保存失败的采集页，在照片栏点「重试保存」。"
+
+    def _position_prompt(self, wf):
+        step = wf.current_step()
+        retry = wf.retaking or any(
+            entry.state == "capture_failed" and (entry.rep, entry.side or "") == (step.rep, step.side)
+            for entry in self.gallery.model.entries
+        )
+        return ("重拍   " if retry else "下一张   ") + position(step)
+
+    def _update_manual_hint(self, wf, can_take):
+        hint = self.manual_hint
+        if not self.banner.isHidden() or self.auto.enabled:
+            hint.hide()
+        elif self.pipeline.has_failures:
+            hint.present("error", "保存失败，已暂停抓拍", self._save_failure_detail())
+        elif not self.camera.is_connected():
+            if wf.active:
+                hint.present("waiting", "等待连接相机", "连接相机后可继续拍摄本行。")
+            else:
+                hint.hide()  # 开机取景区已有连接提示和设备管理入口。
+        elif self._qr_request_pending:
+            hint.present("reading", "正在查询挂牌", "核对田间行后即可开始。")
+        elif self._snap_in_flight:
+            hint.present("locked", "正在检查质量", "请暂时保持当前位置。")
+        elif not can_take or (wf.active and wf.current_step() is None):
+            hint.present("locked", "正在保存", "等待本行照片保存完成。")
+        elif wf.active and self._qr_info:
+            hint.present("ready", f"第 {self._qr_info.row_no} 行已就绪",
+                         self._position_prompt(wf), position_text=True)
+        else:
+            hint.present("waiting", "等待挂牌", "输入挂牌号后按回车或点「开始」。")
+
     def snap(self) -> None:
-        if not self.auto.allowed() or QApplication.activeModalWidget() is not None:
+        if (not self.auto.allowed() or QApplication.activeModalWidget() is not None
+                or QApplication.activePopupWidget() is not None):
             return
         if self._device or self.auto.enabled:
             problem = self._source_problem()
@@ -1504,7 +1767,8 @@ class CaptureWidget(QWidget):
             self._err("请先连接相机")
             return
         if not self.pipeline.can_accept(self._estimated_capture_bytes()):
-            self._status("后台保存中，请稍候；保存失败时请在照片带重试", side=True)
+            location = "照片带" if self.classic else "照片栏"
+            self._status(f"后台保存中，请稍候；保存失败时请在{location}重试", side=True)
             return
         self._clear_input_focus()
         panel = self.spike_panel
@@ -1566,14 +1830,20 @@ class CaptureWidget(QWidget):
             attempt = self._capture_attempts.get(attempt_key, 0) + 1
             job_id = metadata.capture_id
             get_frame = (lambda: stream.fresh_snapshot(job_id)) if stream else (lambda: template_frame)
+            # 在按下快门时取快照。不能从后台保存回调读取下一行或另一页的设置。
+            reporting = dict(self._report_context) if self._report_context else None
+            if reporting and self._device and self._sync_rep_target:
+                reporting["target_reps"] = wf.total
             job = CaptureJob(metadata,self._owner,session,attempt,path,raw_path,
                              get_frame,correction,self.brisque if self._brisque_ok else None,
                              self._brisque_threshold,self._estimated_capture_bytes(),overwrite,
-                             submitted_at=click_t0, reporting=dict(self._report_context) if self._report_context else None,
+                             submitted_at=click_t0, reporting=reporting,
                              **self.auto.shutter_options(step))
             self._sync_gallery_context()
             if not self.pipeline.submit(job):
                 raise RuntimeError("保存队列已满或文件名已被占用，请稍候再拍")
+            if not self.classic:
+                self.view.clear_retry_warning()
             self._capture_attempts[attempt_key] = attempt
             self._preparing_id = job.id
             self._outstanding.add(job.id)
@@ -1586,6 +1856,16 @@ class CaptureWidget(QWidget):
             self._preparing_id = None
             self._refresh_capture_capacity()
             self._err(str(exc))
+
+    def _refresh_score_color(self):
+        self._set_score_color(self._last_score_passed)
+
+    def _set_score_color(self, passed):
+        self._last_score_passed = passed
+        if self.classic:
+            self.lbl_brisque_last.setStyleSheet("color: " + ("#4caf50" if passed else "#ef5350"))
+        else:
+            themed(self.lbl_brisque_last, f"color: {SUCCESS if passed else ERROR};")
 
     def _on_pipeline_event(self, event: CaptureEvent) -> None:
         if self._shutting_down:
@@ -1608,21 +1888,35 @@ class CaptureWidget(QWidget):
                 self._brisque_history.append(event.score)
                 self.lbl_brisque_last.setText(f"{event.path.stem}: {event.score:.2f}  "
                                               f"[{'合格' if event.passed else '不合格'}]")
-                self.lbl_brisque_last.setStyleSheet('color: '+ ('#4caf50' if event.passed else '#ef5350'))
+                self._set_score_color(event.passed)
                 self._on_brisque_threshold_changed(self._brisque_threshold)
             if event.passed:
                 self._play_save_sound()
             else:
-                self.view.show_warning(f"{event.path.stem} 质量不合格，请重拍")
+                if self.classic:
+                    self.view.show_warning(f"{event.path.stem} 质量不合格，请重拍")
+                else:
+                    self.view.show_warning(f"{event.path.stem} 质量不合格，请重拍", retry=True)
             if event.metadata.workflow_active and panel:
                 panel.capture_result(event.session,event.id,passed=event.passed,score=event.score)
-            ready_text = ("可拍下一张" if self.pipeline.can_accept(self._estimated_capture_bytes())
-                          else "质量通过，后台保存中请稍候") if event.passed else "请重拍当前视角"
-            if not self.auto.enabled:
-                self._status(f"{ready_text}；后台待保存 {self.pipeline.pending_count} 张", side=True)
+            if self.classic and not self.auto.enabled:
+                ready = ("可拍下一张" if self.pipeline.can_accept(self._estimated_capture_bytes())
+                         else "质量通过，后台保存中请稍候") if event.passed else "请重拍当前视角"
+                self._status(f"{ready}；后台待保存 {self.pipeline.pending_count} 张", side=True)
+            elif not self.auto.enabled and self.isVisible():
+                if not event.passed:
+                    self._status("请重拍当前视角", side=True)
+                elif (panel and panel.workflow.current_step() is not None
+                      and self.pipeline.can_accept(self._estimated_capture_bytes())):
+                    self._status("可拍下一张", side=True)
+                else:
+                    self._status("质量通过，等待保存完成", side=True)
         elif event.state == 'saved':
             if event.metadata.workflow_active and panel:
                 panel.capture_result(event.session,event.id,saved=True)
+            if (not self.classic and not self.auto.enabled and self.isVisible() and not self._pending()
+                    and not panel.workflow.is_complete() and not self.pipeline.has_failures):
+                self._status("", side=True)
             if event.score is not None:
                 self._append_capture_log(event.path,event.score,event.passed,
                                          event.timings.get('quality_s',0),
@@ -1633,7 +1927,10 @@ class CaptureWidget(QWidget):
         elif event.state == 'failed':
             if event.metadata.workflow_active and panel:
                 panel.capture_result(event.session,event.id,save_failed=True)
-            self.view.show_warning(f"{event.path.stem} 保存失败：{event.message}；请在照片带重试", 5000)
+            if self.classic:
+                self.view.show_warning(f"{event.path.stem} 保存失败：{event.message}；请在照片带重试", 5000)
+            elif self.isVisible():
+                self._status("保存失败，请到左侧照片栏重试", side=True)
         elif event.state == 'capture_failed':
             if event.metadata.workflow_active and panel:
                 panel.workflow.cancel_capture(event.session, event.id)
@@ -1641,9 +1938,18 @@ class CaptureWidget(QWidget):
             if event.score is not None:
                 self._brisque_history.append(event.score)
                 self.lbl_brisque_last.setText(f"{event.path.stem}: {event.score:.2f}  [不合格]")
-                self.lbl_brisque_last.setStyleSheet('color: #ef5350')
+                self._set_score_color(False)
                 self._on_brisque_threshold_changed(self._brisque_threshold)
-            self.view.show_warning(f"未保存 · {event.message}，请重拍", 5000)
+            # 预览只给出处理办法。精确评分及阈值保留在图像处理页和照片详情。
+            reason = event.message or "抓拍失败"
+            if event.score is not None and "质量不合格" in reason:
+                notice = "质量不合格，未保存\n请调整后重拍"
+            else:
+                notice = f"未保存，{reason}" + ("" if "重拍" in reason else "，请重拍")
+            if self.classic:
+                self.view.show_warning(f"未保存 · {event.message}，请重拍", 5000)
+            else:
+                self.view.show_warning(notice, 5000, retry=True)
         self.auto.finished(event)
         self._refresh_capture_capacity()
 
@@ -1871,9 +2177,15 @@ class CaptureWidget(QWidget):
         self.cb_planting_location.setEditText(current)
 
     def _refresh_sync_status(self):
+        if self.classic:
+            return classic_view.refresh_sync_status(self)
         local_failure = bool(self.reporter and self.reporter.failed_local)
         self.btn_sync_retry.setVisible(bool(self._device or not self._offline or local_failure))
-        self.btn_sync_retry.setText("重试写入队列" if self._offline and not self._device else "重试同步")
+        local_only = self._offline and not self._device
+        self.btn_sync_retry.setText("重试写入队列" if local_only else "补传记录")
+        self.btn_sync_retry.setToolTip("把统计记录重新写入本机队列" if local_only
+                                       else "重试补传拍照统计记录，不会重新保存照片。")
+        self.btn_sync_retry.setAccessibleName(self.btn_sync_retry.text())
         if not self.reporter:
             return
         try:
@@ -1885,12 +2197,14 @@ class CaptureWidget(QWidget):
                 if self.reporter.outbox.legacy_waiting():
                     error = (error + "\n" if error else "") + "旧版个人记录请在「设备授权」中补传"
                 source = "本地查码" if self._offline else "联网查码"
-                message = f"{source} · 待同步 {count} 条 · 有网自动补传"
-                self.lbl_sync.setText(message + ("\n" + error if error else ""))
-                self.lbl_sync.setToolTip(f"最近同步 {self.reporter.last_success or '—'}")
+                self.sync_section.setVisible(bool(count or error))
+                message = f"统计记录待同步 {count} 条" if count else ""
+                self.lbl_sync.setText("\n".join(filter(None, (message, error))))
+                self.lbl_sync.setToolTip(f"{source}，联网后自动补传。最近同步 {self.reporter.last_success or '—'}")
                 return
             if self._offline:
-                message = f"本地库 · 待同步 {count} 条 · 已暂停联网"
+                self.sync_section.setVisible(bool(count or local_failure or rejected))
+                message = f"统计记录待同步 {count} 条（离线）"
                 if local_failure:
                     message += "\n照片已保存，队列写入失败，请检查磁盘并重试"
                 elif rejected:
@@ -1899,14 +2213,16 @@ class CaptureWidget(QWidget):
                 self.lbl_sync.setToolTip("切回联网查询，输入拍摄人本人的密钥即可补传。")
                 return
             error = self.reporter.error or rejected
-            self.lbl_sync.setText(f"待同步 {count} 条；最近成功 {self.reporter.last_success or '—'}"
+            self.sync_section.setVisible(bool(count or error or local_failure))
+            self.lbl_sync.setText(f"统计记录待同步 {count} 条"
                                   + (f"\n{error}" if error else ''))
-            self.lbl_sync.setToolTip(error)
+            self.lbl_sync.setToolTip(f"最近同步 {self.reporter.last_success or '—'}")
             if self.reporter.contexts != self._last_context_options:
                 self._last_context_options = list(self.reporter.contexts)
                 self._refresh_source_options()
         except Exception:
-            self.lbl_sync.setText('无法读取统计队列，请检查磁盘；照片保存独立运行')
+            self.sync_section.show()
+            self.lbl_sync.setText('无法读取统计队列，请检查磁盘。照片保存独立运行。')
 
     def _prepare_reporting_context(self):
         info = self._qr_info
@@ -1987,7 +2303,10 @@ class CaptureWidget(QWidget):
         self._report_context = None
         self._sync_gallery_context()
         self.lbl_save_dir.setText(str(self._save_dir))
-        self.lbl_save_dir.setStyleSheet("color: #d8d8d8;")
+        self._picked_directory = True
+        if self.classic:
+            self.lbl_save_dir.setStyleSheet("color: #d8d8d8;")
+        self.lbl_save_dir.setToolTip(str(self._save_dir))
         if self.spike_panel is not None:
             self.spike_panel.request_refresh()
         return True
@@ -2341,12 +2660,18 @@ class CaptureWidget(QWidget):
             self.lbl_wb_preset.setText(
                 f"白平衡来源: 用户保存 | {wb}"
             )
-            self.lbl_wb_preset.setStyleSheet("color: #f29429; font-size: 11px;")
+            if self.classic:
+                self.lbl_wb_preset.setStyleSheet("color: #f29429; font-size: 11px;")
+            else:
+                themed(self.lbl_wb_preset, f"color: {ACCENT}; font-size: 12px;")
         else:
             self.lbl_wb_preset.setText(
                 f"白平衡来源: 出厂默认 | {wb}"
             )
-            self.lbl_wb_preset.setStyleSheet("color: #aaa; font-size: 11px;")
+            if self.classic:
+                self.lbl_wb_preset.setStyleSheet("color: #aaa; font-size: 11px;")
+            else:
+                themed(self.lbl_wb_preset, f"color: {MUTED}; font-size: 12px;")
 
     def _clear_input_focus(self) -> None:
         """把当前输入控件的焦点收回,触发 editingFinished;按 Esc 或抓拍前调用。"""
@@ -2364,6 +2689,17 @@ class CaptureWidget(QWidget):
         self.btn_connect.setEnabled(not connected)
         self.btn_disconnect.setEnabled(connected)
         self.btn_stream.setEnabled(connected)
+        if not self.classic:
+            live = connected and streaming
+            text = "实时预览" if live else "预览暂停" if connected else "未连接相机"
+            model = getattr(self._connected_info, "model", "") if connected else ""
+            self.live_status.setText(text)
+            self.live_status.setToolTip(f"相机型号  {model}" if model else text)
+            self.live_status.setAccessibleDescription(model or text)
+            set_symbol(self.btn_stream, "stop" if live else "play", MUTED, 15)
+            self.btn_stream.setAccessibleName("停止采集" if live else "连续采集")
+            set_symbol(self.live_mark, "live", ACCENT if live else MUTED, 17, 1.0)
+            self.view.set_camera_ready(connected, streaming)
         self.btn_single.setEnabled(connected)
         self.btn_snap.setEnabled(connected and not self._snap_in_flight
                                  and not self._closing and self.pipeline.can_accept() and self.auto.allowed()
@@ -2412,7 +2748,10 @@ class CaptureWidget(QWidget):
                 self.lbl_ffc_status.setText("校正状态: 仅有暗场,缺亮场 — 请采集亮场")
             else:
                 self.lbl_ffc_status.setText("校正状态: 未采集参考")
-            self.lbl_ffc_status.setStyleSheet("color: #888; font-size: 11px;")
+            if self.classic:
+                self.lbl_ffc_status.setStyleSheet("color: #888; font-size: 11px;")
+            else:
+                themed(self.lbl_ffc_status, f"color: {MUTED}; font-size: 12px;")
             self.cb_ffc_enable.setEnabled(False)
             self.cb_ffc_enable.blockSignals(True)
             self.cb_ffc_enable.setChecked(False)
@@ -2440,9 +2779,13 @@ class CaptureWidget(QWidget):
             )
         else:
             txt = f"校正状态: {state} | {dark_tag}"
-        color = "#f29429" if self.correction.enabled else "#888"
+        color = ACCENT if self.correction.enabled else MUTED
         self.lbl_ffc_status.setText(txt)
-        self.lbl_ffc_status.setStyleSheet(f"color: {color}; font-size: 11px;")
+        if self.classic:
+            color = "#f29429" if self.correction.enabled else "#888"
+            self.lbl_ffc_status.setStyleSheet(f"color: {color}; font-size: 11px;")
+        else:
+            themed(self.lbl_ffc_status, f"color: {color}; font-size: 12px;")
 
     def _capture_dark_field(self) -> None:
         """采集暗场(盖镜头)。会立刻持久化(如果同时有亮场)。"""
@@ -2463,9 +2806,9 @@ class CaptureWidget(QWidget):
         chan_max = summary["max"]
         notes = []
         if float(np.mean(mean)) > 20:
-            notes.append("⚠️ 暗场均值 > 20,可能没盖好镜头或环境漏光")
+            notes.append("暗场均值 > 20,可能没盖好镜头或环境漏光")
         if (chan_max >= 50).any():
-            notes.append("⚠️ 有像素 > 50,确认镜头盖严实")
+            notes.append("有像素 > 50,确认镜头盖严实")
 
         # 只有同时存在亮场时才落盘(npz 至少要 flat 字段)
         if self.correction.has_flat:
@@ -2508,11 +2851,11 @@ class CaptureWidget(QWidget):
         avg = float(np.mean(raw_mean))
         notes = []
         if avg < 80:
-            notes.append("⚠️ 整体偏暗,建议加大曝光重新采集")
+            notes.append("整体偏暗,建议加大曝光重新采集")
         elif avg > 235:
-            notes.append("⚠️ 接近饱和,角落像素可能被裁掉,建议降低曝光重新采集")
+            notes.append("接近饱和,角落像素可能被裁掉,建议降低曝光重新采集")
         if (chan_max >= 254).any():
-            notes.append("⚠️ 部分像素已饱和(=255),校正在这些位置不可靠")
+            notes.append("部分像素已饱和(=255),校正在这些位置不可靠")
         if not self.correction.has_dark:
             notes.append("ℹ️ 未采暗场,当前按 D=0 计算 — 短曝光下影响可忽略")
 
@@ -2592,19 +2935,26 @@ class CaptureWidget(QWidget):
         return not problem
 
     def _clear_tag_identity(self):
+        if not self.classic:
+            self.view.clear_retry_warning()
         if self._row_storage is not None:
             self._display_format(self._preferred_format)
         self._active_field_tag_code = None
         self._qr_info = None
         self._row_storage = None
         self._report_context = None
+        self._draw_empty_identity()
+
+    def _draw_empty_identity(self):
+        if self.classic:
+            return classic_view.clear_identity(self)
         if self._device:
             if self._offline and not self._tag_db:
                 message = self._tag_db_error or "请选择本地挂牌库。"
             elif not self._person:
-                message = "请先确认设备授权，在右上角输入姓名并登记。"
+                message = "请在右上角核对授权，输入姓名并登记。"
             else:
-                message = f"拍摄人 {self._person['display_name']} · {person_number(self._person['id'])}，请扫码或输入挂牌号。"
+                message = ""  # 已登记，操作提示由扫码或手输区显示。
         elif not self._offline:
             message = "请扫码或输入挂牌号，联网确认田间行后开始。"
         elif not self._tag_db:
@@ -2612,8 +2962,12 @@ class CaptureWidget(QWidget):
         elif not self._offline_photographer_id:
             message = "请在右上角选择自己的拍摄账号，联网补传时需使用该账号密钥。"
         else:
-            message = "本地库已就绪，请扫码或输入挂牌号。"
+            message = ""
+        self.material_info.set_details()
+        self.material_row.hide()
+        self.material_name.hide()
         self.lbl_planting_info.setText(message)
+        self.material_area.setVisible(bool(message))
 
     def _start_from_manual_tag(self):
         if self._qr_request_pending or self._shutting_down:
@@ -2782,6 +3136,10 @@ class CaptureWidget(QWidget):
             self._set_qr_request_pending(False)
             self.auto.resolved(info)
             return
+        reopen = self.auto.reopening
+        if reopen and (reopen[0] != request_id or reopen[1] != info):
+            self._on_qr_detection_failed(request_id, "本行信息已变化，请重新核对挂牌和拍摄人")
+            return
         self._show_identity(info)
         ok, reason = self._spike_precheck()
         if not ok:
@@ -2792,7 +3150,15 @@ class CaptureWidget(QWidget):
         started = self.spike_panel.start_with_prefix(self._row_storage.prefix, checked=True)
         if not started:
             self._clear_tag_identity()
+        elif not self.classic and self.isVisible():
+            # 输入框已收起，包括重开已拍满的行。清除上轮自动重置留下的输入提示。
+            self._status("", side=True)
         self._set_qr_request_pending(False)
+        if started and reopen:
+            try:
+                self.auto.select_single(reopen[2], reopen[3])
+            except (ValueError, OSError) as exc:
+                self.view.show_warning(f"未选中重拍位置，{exc}", 6500)
 
     def _show_identity(self, info):
         self._qr_info = info
@@ -2802,15 +3168,25 @@ class CaptureWidget(QWidget):
         self.sp_planting_year.setValue(info.year)
         self.cb_planting_location.setEditText(info.location)
         self.le_prefix.setText(info.code)
+        self._draw_identity(info)
+
+    def _draw_identity(self, info):
+        if self.classic:
+            return classic_view.show_identity(self, info)
         population = info.planting_population['name'] if info.planting_population else '无群体'
-        name = info.global_material['name'] or '未填写名称'
+        name = info.global_material['name'] or info.accession_no
         replicate = info.section.get('replicate') if info.section else None
-        attribution = (f"登记人 {self._person['display_name']} · {person_number(self._person['id'])}\n"
-                       if self._device else "")
-        self.lbl_planting_info.setText(
-            attribution + f"{info.year} · {info.location} · {population}\n"
-            f"当前编号 {info.accession_no} · {name}\n"
-            f"第 {info.row_no} 行 · 挂牌 {info.code}" + (f" · 田间重复 {replicate}" if replicate else ''))
+        self.material_area.show()
+        self.material_name.setText(name)
+        self.material_name.show()
+        self.material_row.setText(f"第 {info.row_no} 行")
+        self.material_row.show()
+        self.lbl_planting_info.setText(f"编号 {info.accession_no}      挂牌 {info.code}")
+        self.material_info.set_details((
+            ("材料名称", name), ("材料编号", info.accession_no), ("挂牌号", info.code),
+            ("田间行号", info.row_no), ("田间重复", replicate),
+            ("年份", info.year), ("地点", info.location), ("群体", population),
+        ))
 
     def _spike_precheck(self) -> tuple[bool, str]:
         """工作流开始前置检查:保存文件夹必须已设(续拍检测和抓拍都依赖它)。
@@ -2864,7 +3240,9 @@ class CaptureWidget(QWidget):
         """全部 PASSED 后由 SpikePanel 发出 — 这里只做提示。"""
         self.gallery.mark_complete()
         if not self.auto.enabled:
-            self._status("✓ 本行采集已保存，1.5 秒后自动重置", side=True)
+            if self._qr_info is not None and self._row_storage is not None:
+                self.auto.last_manual = self._qr_info, self._row_storage
+            self._status("✓ 本行采集已保存，1.5 秒后自动重置" if self.classic else "本行照片已保存", side=True)
 
     def _clear_prefix_after_workflow(self) -> None:
         """整轮工作流完成自动重置时清空品种前缀,防止下一品种忘改覆盖照片。"""
@@ -2872,7 +3250,7 @@ class CaptureWidget(QWidget):
         self.le_prefix.clear()
         if self._prefix_source == "manual":
             self.le_prefix.setFocus()
-            message = "请输入下一张挂牌号再开始"
+            message = "请输入下一张挂牌号再开始" if self.classic else "请输入下一张挂牌号。重拍可点击左侧照片。"
         else:
             message = "请识别下一张挂牌二维码"
         self._status(message, side=True)

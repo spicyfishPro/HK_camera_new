@@ -56,6 +56,9 @@ class Releases(unittest.TestCase):
 
     def test_only_newer_stable_versions_and_correct_asset(self):
         for current, latest, expected in (("2.9", "2.10", True), ("2.10", "2.9", False),
+                                          ("2.9", "3.0", True), ("2.10", "3.0", True),
+                                          ("3.0", "2.10", False), ("3.0", "3.0", False),
+                                          ("3.0.0", "3.0", False), ("3.0", "3.0.1", True),
                                           ("2.9.0", "2.9", False), ("2.9", "2.9.1", True)):
             with patch.object(updates, "_read", return_value=json.dumps(self.info(latest))):
                 result = updates.check_latest(current)

@@ -30,7 +30,7 @@ from capture_fixtures import tag_info, tag_payload, write_tag_database
 from test_acquisition_metadata import sample_metadata  # noqa: E402
 from core.capture_pipeline import CaptureEvent  # noqa: E402
 from core.spike_workflow import StepStatus  # noqa: E402
-from ui.style import build_dark_palette, DARK_QSS  # noqa: E402
+from ui.style import build_palette, QSS  # noqa: E402
 from PyQt6.QtWidgets import QScrollArea  # noqa: E402
 
 
@@ -40,12 +40,37 @@ def settle(app):
         time.sleep(0.01)
 
 
+def check_control_width(tab):
+    # Qt 在设置页第一次显示前不会完成滚动条和内容的布局。
+    # 按实际操作依次进入三页，逐一检查后回到采集页。
+    from PyQt6.QtWidgets import QApplication
+
+    def check():
+        for area in tab.findChildren(QScrollArea):
+            if area.isVisible() and area.widget().width() > area.viewport().width():
+                raise RuntimeError(f"可见控制栏被内容撑宽，{area.widget().width()} > {area.viewport().width()}")
+
+    check()
+    tab.settings_button.click()
+    page = tab.param_tabs.currentIndex()
+    for i in range(tab.param_tabs.count()):
+        tab.param_tabs.setCurrentIndex(i)
+        settle(QApplication.instance())
+        assert tab.param_tabs.widget(i).isVisible()
+        check()
+    tab.param_tabs.setCurrentIndex(page)
+    tab.settings_button.click()
+    settle(QApplication.instance())
+    assert tab.task_scroll.isVisible()
+    check()
+
+
 def render(output: Path):
     output.mkdir(parents=True, exist_ok=True)
     app = QApplication.instance() or QApplication([])
     app.setStyle("Fusion")
-    app.setPalette(build_dark_palette())
-    app.setStyleSheet(DARK_QSS)
+    app.setPalette(build_palette())
+    app.setStyleSheet(QSS)
     render_offline(app, output)
     with tempfile.TemporaryDirectory(prefix="capture-ui-") as directory:
         folder = Path(directory)
@@ -62,15 +87,12 @@ def render(output: Path):
         tab.camera.is_connected = lambda: True
         tab._save_dir = Path(directory)
         tab.lbl_save_dir.setText(directory)
-        tab._qr_info = tag_info(number="RIL245", row="668", group="ND3097×LX987", name="界面验证材料")
-        tab._active_field_tag_code = "P1"
-        tab.le_prefix.setText("P1")
-        tab.sp_planting_year.setValue(2026)
-        tab.cb_planting_location.setEditText('鸡泽')
-        tab.lbl_planting_info.setText("2026 · 鸡泽 · ND3097×LX987\n当前编号 RIL245 · 界面验证材料\n第 668 行 · 挂牌 P1")
+        tab._show_identity(tag_info(number="RIL245", row="668", group="ND3097×LX987", name="界面验证材料"))
+        tab._update_button_states()
         wf = tab.spike_panel.workflow
         wf.start("RIL245_行668", 5)
         tab.spike_panel._rebuild_grid()
+        tab._update_prefix_source_controls()
         tab._sync_gallery_context()
         tab.lbl_model.setText("设备型号：界面验证用模拟相机")
         frame = np.full((800, 1000, 3), 30, np.uint8)
@@ -138,15 +160,12 @@ def render(output: Path):
         for width, height in ((1000, 600), (1366, 768), (1600, 900)):
             window.resize(width, height)
             window.show()
-            tab._capture_splitter.setSizes([height - 255, 190])
             settle(app)
             tab._show_preview_frame(frame)
             tab.view.fit_to_window()
             tab.gallery.list.horizontalScrollBar().setValue(0)
             settle(app)
-            for area in tab.findChildren(QScrollArea):
-                if area.widget().width() > area.viewport().width():
-                    raise RuntimeError("控制栏被内容撑宽，请检查路径标签和系统字体")
+            check_control_width(tab)
             target = output / f"capture-{width}x{height}-scale{scale}.png"
             if not window.grab().save(str(target)):
                 raise RuntimeError(f"无法输出截图: {target}")
@@ -162,6 +181,10 @@ def render(output: Path):
 
 def render_offline(app, output):
     """演示两个页签共用的本地库选择，使用临时虚构挂牌及拍摄人。"""
+    from PyQt6.QtCore import QTimer
+    from qr_frames import SimulatedStream, card
+    from test_capture_ui import pump
+
     with tempfile.TemporaryDirectory(prefix="offline-ui-") as directory:
         folder = Path(directory)
         write_tag_database(
@@ -173,6 +196,7 @@ def render_offline(app, output):
         with patch("ui.capture_widget.BRISQUEScorer", return_value=_FakeScorer()), \
                 patch("ui.main_window.ROOT_USER", folder):
             window = MainWindow(reporter=SyncService(folder / 'queue', start=False, device=LabDevice().client))
+        preview = QTimer(window)
         try:
             window.resize(1000, 600)
             window.show()
@@ -193,17 +217,31 @@ def render_offline(app, output):
                 cv2.resize(qr, (500, 500), interpolation=cv2.INTER_NEAREST), cv2.COLOR_GRAY2BGR
             )
             cv2.putText(frame, "TEST", (30, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (70, 70, 70), 2)
-            from qr_frames import feed
-            from test_capture_ui import pump
-            feed(tab, frame)
-            pump(lambda: tab.spike_panel.workflow.active)
-            if not tab.spike_panel.workflow.active:
-                raise RuntimeError("离线扫码未启动")
+            # 离屏渲染大图和缩放可能超过一帧的有效期。和现场取流一样持续提供
+            # 当前挂牌的图像，等真正的识别与写盘结果，不延长软件的判定时限。
+            stream = SimulatedStream(tab, frame)
+            preview.timeout.connect(lambda: tab._show_preview_frame(stream.frame))
+            preview.start(100)
+            tab._update_button_states(streaming=True)
+            tab.btn_stream.setText("停止采集")
+            workflow = tab.spike_panel.workflow
+
+            def wait_for(code, ready):
+                if not pump(lambda: tab.auto.scanner.stable == code and ready(), timeout=15):
+                    raise RuntimeError(f"{code} 未就绪，{tab.banner.title.text()} {tab.banner.detail.text()}")
+
+            def shoot(expected):
+                wait_for("P123", lambda: tab.btn_snap.isEnabled() and tab.auto.allowed())
+                tab.btn_snap.click()
+                assert pump(lambda: not tab._pending() and workflow.saved_count == expected, timeout=15)
+                assert len(stream.shutters) == expected
+
+            wait_for("P123", lambda: workflow.active)
             for width, height in ((1000, 600), (1366, 768)):
-                feed(tab, frame, count=1)
                 window.resize(width, height)
                 window._cancel_auto_connect()
                 settle(app)
+                wait_for("P123", tab.btn_snap.isEnabled)
                 tab.view.fit_to_window()
                 if (window.tabs.tabBar().geometry().intersects(source.geometry())
                         or source.width() < source.minimumSizeHint().width()):
@@ -212,40 +250,29 @@ def render_offline(app, output):
                 target = output / f"offline-{width}x{height}-scale{scale}.png"
                 if not window.grab().save(str(target)):
                     raise RuntimeError(f"无法输出截图: {target}")
-            from PyQt6.QtCore import QTimer
-            from qr_frames import card
 
-            def snap_state(name):
+            def snap_state(name, code, ready):
                 settle(app)
+                wait_for(code, ready)
                 tab.view.fit_to_window()
                 if not window.grab().save(str(output / f"auto-{name}-scale{scale}.png")):
                     raise RuntimeError("采集状态截图失败")
 
-            if not tab.btn_snap.isEnabled():
-                raise RuntimeError("检测到有效挂牌后抓拍没有就绪")
-            tab.btn_snap.click()
-            assert pump(lambda: not tab._pending())
-            feed(tab, frame, 1)
-            snap_state("locked")
+            shoot(1)
+            snap_state("locked", "P123", tab.btn_snap.isEnabled)
             next_frame = card("P124", width=1000, height=800)
             cv2.putText(next_frame, "TEST - P124", (30, 80), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (70, 70, 70), 2)
-            feed(tab, next_frame)
-            assert pump(lambda: tab.auto._operation == "switch")
+            stream.frame = next_frame
             window.resize(1000, 600)
-            snap_state("conflict-small")
+            snap_state("conflict-small", "P124", lambda: tab.auto._operation == "switch")
             window.resize(1366, 768)
-            feed(tab, next_frame, 1)
-            snap_state("conflict")
+            snap_state("conflict", "P124", lambda: tab.auto._operation == "switch")
             tab.banner.cancel.click()
-            feed(tab, frame)
-            assert pump(lambda: tab.btn_snap.isEnabled())
-            for _ in range(9):
-                feed(tab, frame, 1)
-                tab.btn_snap.click()
-                assert pump(lambda: not tab._pending())
-            assert tab.spike_panel.workflow.is_complete()
-            feed(tab, frame, 1)
-            snap_state("complete")
+            stream.frame = frame
+            for expected in range(2, 11):
+                shoot(expected)
+            assert workflow.is_complete()
+            snap_state("complete", "P123", lambda: tab.auto._operation == "retake")
             saved = []
 
             def choose():
@@ -259,10 +286,12 @@ def render_offline(app, output):
                     finally:
                         dialog.reject()
 
+            wait_for("P123", lambda: tab.auto._operation == "retake")
             QTimer.singleShot(100, choose)
             tab.banner.action.click()
             assert saved == [True]
         finally:
+            preview.stop()
             window.wheat_tab._stream = None
             window.close()
             settle(app)

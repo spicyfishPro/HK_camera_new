@@ -29,12 +29,18 @@ from core.updates import Release
 from device_fixtures import LabDevice
 
 
-def old_app(root: Path, work: Path):
-    old = Release("2.9")
+BASELINES = {
+    "2.9": "34e793cdfb2504abe9ebe7d807ba7ea6cb8bb541f9781dbbb5b7a5c89ee97636",
+    "2.10": "3989ca0c156763df78d272436fc29ceb598e26251c0c3c9269ee1b9bcb84f4eb",
+}
+
+
+def old_app(root: Path, work: Path, version: str):
+    old = Release(version)
     baseline = work / old.name
     with urllib.request.urlopen(old.url, timeout=60) as src, baseline.open("xb") as dst:
         shutil.copyfileobj(src, dst)
-    if file_hash(baseline) != "34e793cdfb2504abe9ebe7d807ba7ea6cb8bb541f9781dbbb5b7a5c89ee97636":
+    if file_hash(baseline) != BASELINES[version]:
         raise ValueError("基准发行包不匹配")
     with zipfile.ZipFile(baseline) as z:
         z.extractall(root)
@@ -82,7 +88,7 @@ def close_and_verify(exe: Path) -> None:
         kernel.CloseHandle(handle)
 
 
-def check():
+def check(version: str):
     if os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise RuntimeError("只允许在临时 Windows CI 环境运行")
     archive = Path(__file__).resolve().parents[1] / "release" / asset_name(APP_VERSION)
@@ -92,11 +98,11 @@ def check():
     os.environ["LOCALAPPDATA"] = str(work / "临时用户")
     verify_package(archive, APP_VERSION, digest, signature, extract=work / "signed")
     assert json.loads((work / "signed" / INFO).read_bytes())["git_commit"] == os.environ["GITHUB_SHA"]
-    old_app(root, work)
-    # Use the helper and manifest shipped by 2.9, without modifying that installation.
+    old_app(root, work, version)
+    # Use the helper and manifest shipped by the old release, without modifying that installation.
     assert (root / INTERNAL / HELPER).is_file()
     assert json.loads((root / MANIFEST).read_bytes()) == installed_files(root)
-    print("Verified unmodified 2.9 release, original update helper and manifest", flush=True)
+    print(f"Verified unmodified {version} release, original update helper and manifest", flush=True)
     vault = WindowsVault()
     device = DeviceClient(vault)
     request = json.loads(device.application())
@@ -148,4 +154,5 @@ def check():
 
 
 if __name__ == "__main__":
-    check()
+    for baseline_version in BASELINES:
+        check(baseline_version)

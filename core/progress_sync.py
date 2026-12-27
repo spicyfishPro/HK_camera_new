@@ -16,6 +16,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .device_auth import DeviceError
+from .spike_workflow import validate_reps
 
 DEVICE_PREFIX = 'key:device-v1:'
 API_ROOT = 'https://wheat.cau.edu.cn/seed-inventory/api/v1/capture-progress/'
@@ -80,6 +81,12 @@ class Outbox:
         if not device and ("person_id" in payload or "person_name" in payload):
             raise ValueError("设备登记记录不能改用旧版通道")
         state = "device_pending" if device else "pending"
+        if "target_reps" in payload or "record_type" in payload:
+            if not device or payload.get("schema_version") != 2:
+                raise ValueError("采样目标只能由已授权设备同步")
+            validate_reps(payload.get("target_reps"))
+            # 旧设备客户端不认识采样目标，禁止它把这类记录当成普通照片提前确认。
+            state = "target_pending"
         body = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         with self.lock, self.connect() as db:
             existing = db.execute('SELECT payload, actor FROM records WHERE id=?', (payload['capture_id'],)).fetchone()
@@ -91,7 +98,7 @@ class Outbox:
     def device_batch(self, device_id):
         with self.lock, self.connect() as db:
             return db.execute(
-                'SELECT id,payload FROM records WHERE state="device_pending" AND actor=? AND owner IS NULL ORDER BY rowid LIMIT 50',
+                'SELECT id,payload FROM records WHERE state IN ("device_pending","target_pending") AND actor=? AND owner IS NULL ORDER BY rowid LIMIT 50',
                 (DEVICE_PREFIX + device_id,)
             ).fetchall()
 
@@ -111,7 +118,7 @@ class Outbox:
 
     def pending(self, *, legacy_only=False):
         with self.lock, self.connect() as db:
-            query = 'SELECT id,payload,actor,owner FROM records WHERE state IN ("pending", "device_pending")'
+            query = 'SELECT id,payload,actor,owner FROM records WHERE state IN ("pending", "device_pending", "target_pending")'
             params = ()
             if legacy_only:
                 query += ' AND state="pending" AND actor NOT LIKE ?'
@@ -125,13 +132,14 @@ class Outbox:
     def summary(self):
         with self.lock, self.connect() as db:
             count = db.execute('SELECT count(*) FROM records WHERE state!="sent"').fetchone()[0]
-            rejected = db.execute('SELECT error FROM records WHERE state IN ("rejected","device_rejected") LIMIT 1').fetchone()
+            rejected = db.execute('SELECT error FROM records WHERE state IN ("rejected","device_rejected","target_rejected") LIMIT 1').fetchone()
             return count, rejected[0] if rejected else ''
 
     def retry(self):
         with self.lock, self.connect() as db:
             db.execute('UPDATE records SET state="pending",error="" WHERE state="rejected"')
             db.execute('UPDATE records SET state="device_pending",error="" WHERE state="device_rejected"')
+            db.execute('UPDATE records SET state="target_pending",error="" WHERE state="target_rejected"')
 
     def bind_owner(self, actor, owner):
         with self.lock, self.connect() as db:
@@ -225,6 +233,26 @@ class SyncService:
         return {'actor': DEVICE_PREFIX + device_id, 'device_id': device_id, 'device_model': self.device_model,
                 'person_id': person['id'], 'person_name': person['display_name']}
 
+    def queue_rep_target(self, info, mode, total):
+        """明确修改已核对行的目标。独立事件不触发快门，也不用等下一张照片。"""
+        validate_reps(total)
+        if not self.device or info.is_ck or mode not in ("wheat", "grain"):
+            raise ValueError("需要设备授权和有效的采集行")
+        if info.source_reference.get("kind") == "external" and mode != "grain":
+            raise ValueError("外部材料只支持籽粒拍摄")
+        context = self.device_snapshot(info.photographer)
+        actor = context.pop("actor")
+        payload = dict(
+            **context, **info.identity_payload(),
+            record_type="rep_target", target_reps=total, mode=mode,
+            capture_id=str(uuid4()), captured_at=datetime.now().astimezone().isoformat(timespec="microseconds"),
+            accession_no=info.accession_no, field_tag_code=info.code,
+            year=info.year, location=info.location,
+        )
+        # 调用者在修改工作流前检查持久化结果。失败时保留原设置，避免静默丢失调整。
+        self.outbox.enqueue(payload, actor)
+        self._wake.set()
+
     def record(self, job):
         context = job.reporting
         if not context or context.get('is_ck'):
@@ -241,6 +269,8 @@ class SyncService:
                 'planting_plan_id', 'global_material_id', 'membership_id', 'planting_population_id', 'section_id')})
         if context['actor'].startswith(DEVICE_PREFIX):
             payload.update(person_id=context['person_id'], person_name=context['person_name'])
+            if "target_reps" in context:
+                payload["target_reps"] = context["target_reps"]
         elif context['actor'].startswith(OFFLINE_ACTOR_PREFIX):
             payload['offline_photographer_id'] = context['owner']
         item = (payload, context['actor'], context.get('owner'))
@@ -341,9 +371,15 @@ class SyncService:
         if any(r.get('device_id') != device.device_id or r.get('capture_id') != cid
                for (cid, _), r in zip(rows, batch)):
             raise DeviceError("设备记录与本机不符，请核对原拍照电脑。")
-        response = device.call('batch', {'records': batch})
+        targets = {r['capture_id'] for r in batch if 'target_reps' in r}
+        request = {'records': batch}
+        if targets:
+            request['target_version'] = 1
+        response = device.call('batch', request)
         if not self._can_sync(generation):
             return
+        if targets and (type(response.get('target_version')) is not int or response['target_version'] != 1):
+            raise DeviceError('平台尚未确认 Rep 目标，记录已保留，将自动重试。')
         results = response.get('results')
         if (not isinstance(results, list) or len(results) != len(rows)
                 or not all(isinstance(item, dict) and isinstance(item.get('capture_id'), str)
@@ -353,7 +389,8 @@ class SyncService:
         successful = False
         for item in results:
             if item['status'] == 'rejected':
-                self.outbox.update(item['capture_id'], 'device_rejected', str(item.get('detail', '记录被拒绝'))[:300])
+                state = 'target_rejected' if item['capture_id'] in targets else 'device_rejected'
+                self.outbox.update(item['capture_id'], state, str(item.get('detail', '记录被拒绝'))[:300])
             else:
                 self.outbox.update(item['capture_id'], 'sent')
                 successful = True

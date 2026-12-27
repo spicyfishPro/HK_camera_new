@@ -61,7 +61,13 @@ def feed(tab, frame, count=3, *, timeout=5):
             QApplication.processEvents()
             time.sleep(0.002)
         scanner._due = 0
+        previous = tab.auto._last_frame
         tab._show_preview_frame(frame.copy())
+        if (not scanner.busy and previous and tab.auto._last_frame - previous > scanner.max_age
+                and previous < tab.auto._last_frame < scanner._since):
+            # 切换布局或等网络期间可能停帧。超时后首帧只用于重置识别器，
+            # 再送一帧才属于新识别周期。其他未采样情况仍按测试失败处理。
+            tab._show_preview_frame(frame.copy())
         if not scanner.busy:
             raise AssertionError(
                 f"模拟新帧未被处理 visible={tab.isVisible()} enabled={tab.auto.enabled} "

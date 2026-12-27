@@ -1,173 +1,301 @@
-"""深色主题:用 QPalette 控制基础配色,Fusion 风格自动渲染控件原生箭头;
-QSS 只覆盖 palette 控不到的地方(tab 下划线、GroupBox 边框、状态栏等)。"""
-
+"""现代工作台的语义色和 Qt 样式。经典版独立使用 2.10 原始调色板。"""
 from __future__ import annotations
+
+import re
 
 from PyQt6.QtGui import QColor, QPalette
 
+# 图标、委托绘制与局部样式都引用角色，切换时不从已渲染的颜色反推含义。
+ACCENT = "@accent"
+PHOTO_MARK = "@photoMark"
+PRIMARY = "@primary"
+ON_PRIMARY = "@onPrimary"
+INK = "@ink"
+ERROR = "@error"
+ERROR_BG = "@errorBg"
+DANGER = "@danger"
+PROGRESS = "@clock"
+PROGRESS_BG = "@progressBg"
+PROGRESS_TEXT = "@progressText"
+SUCCESS = "@success"
+SUCCESS_BG = "@successBg"
+ACTIVE_BG = "@active"
+ACTIVE_TEXT = "@strong"
+PAPER = "@paper"
+CANVAS = "@canvas"
+SURFACE = "@surface"
+BORDER = "@border"
+MUTED = "@muted"
+SECONDARY = "@secondary"
+INACTIVE = "@inactive"
+KEY_EDGE = "@keyEdge"
+FIELD_EDGE = "@edge"
 
-# ---- 调色板 -------------------------------------------------------------
+# 每行依次为现代浅色与现代深色。深色下分开控制蓝字、实底按钮和高亮。
+_ROLES = {
+    PAPER:           ("#FFFFFF", "#222530"),
+    CANVAS:          ("#E8EBEF", "#14161D"),
+    SURFACE:         ("#F3F5F8", "#2E303D"),
+    "@choice":       ("#EDF0F5", "#171A23"),
+    "@selected":     ("#FFFFFF", "#30476D"),
+    "@input":        ("#FFFFFF", "#1A1D26"),
+    "@status":       ("#F6F7FA", "#1C1F29"),
+    "@disabled":     ("#E5E8EE", "#353946"),
+    BORDER:          ("#D9DDE5", "#404554"),
+    "@edge":         ("#828697", "#838C9F"),
+    "@classic":      ("#d8d8d8", "#d8d8d8"),
+    "@shade":        ("#AAB0BE", "#171A21"),
+    INK:             ("#2E2F3B", "#F0F2F8"),
+    SECONDARY:       ("#444857", "#D5DAE6"),
+    MUTED:           ("#555968", "#B3BBCD"),
+    INACTIVE:        ("#616574", "#A6AFC2"),
+    ACCENT:          ("#3B63A8", "#A3C5FF"),
+    PHOTO_MARK:      ("#3B63A8", "#3B63A8"),  # 同一照片上的蓝色标记不随窗口底色变亮。
+    PRIMARY:         ("#3B63A8", "#446EB5"),
+    ON_PRIMARY:      ("#FFFFFF", "#FFFFFF"),
+    "@hover":        ("#315590", "#4B73BC"),
+    "@pressed":      ("#274475", "#345899"),
+    "@focus":        ("#0B101F", "#E1EBFF"),
+    KEY_EDGE:        ("#CEDFFB", "#DCE9FF"),
+    ACTIVE_BG:       ("#EBF1FB", "#263959"),
+    ACTIVE_TEXT:     ("#2C4E8A", "#BDD6FF"),
+    "@subtle":       ("#F3F6FC", "#303E55"),
+    "@pressShade":   ("#DCE6F8", "#364C70"),
+    "@inputFocus":   ("#F7F9FE", "#222F46"),
+    SUCCESS:         ("#106A49", "#78D5A8"),
+    SUCCESS_BG:      ("#E1F3E9", "#1D4037"),
+    PROGRESS:        ("#897263", "#F1BF92"),
+    PROGRESS_BG:     ("#FEEDDD", "#493629"),
+    PROGRESS_TEXT:   ("#635143", "#FFDBB9"),
+    ERROR:           ("#9A1F2C", "#FFA4AF"),
+    ERROR_BG:        ("#FBECEF", "#502934"),
+    DANGER:          ("#9A1F2C", "#AC3247"),
+    "@dangerhover":  ("#801924", "#BC3950"),
+    "@dangerpressed": ("#661421", "#912336"),
+    "@dangerDim":    ("#F7EFF1", "#432D38"),
+    "@dangerInk":    ("#785961", "#DDB2BD"),
+    "@dangerLine":   ("#EFDCE0", "#664352"),
+}
+LIGHT = {key: pair[0] for key, pair in _ROLES.items()}
+DARK = {key: pair[1] for key, pair in _ROLES.items()}
+_current = LIGHT
+_TOKEN = re.compile(r"@[a-zA-Z]+")
 
-_BG = QColor(43, 43, 43)         # 主背景 #2b2b2b
-_BG_ALT = QColor(35, 35, 35)     # 输入框背景 #232323
-_BG_BTN = QColor(58, 58, 58)     # 按钮背景 #3a3a3a
-_BG_TIP = QColor(53, 53, 53)     # tooltip 背景 #353535
-_FG = QColor(216, 216, 216)      # 主文字 #d8d8d8
-_FG_DIS = QColor(120, 120, 120)  # 禁用文字
-_FG_PLACE = QColor(120, 120, 120)
-_ACCENT = QColor(242, 148, 41)   # 海康风的橙色 #f29429
-_ACCENT_FG = QColor(26, 26, 26)  # 选中态前景(黑底字)
+
+def color(role: str) -> str:
+    return _current[role]
 
 
-def build_dark_palette() -> QPalette:
-    p = QPalette()
-    p.setColor(QPalette.ColorRole.Window, _BG)
-    p.setColor(QPalette.ColorRole.WindowText, _FG)
-    p.setColor(QPalette.ColorRole.Base, _BG_ALT)
-    p.setColor(QPalette.ColorRole.AlternateBase, _BG)
-    p.setColor(QPalette.ColorRole.ToolTipBase, _BG_TIP)
-    p.setColor(QPalette.ColorRole.ToolTipText, _FG)
-    p.setColor(QPalette.ColorRole.Text, _FG)
-    p.setColor(QPalette.ColorRole.Button, _BG_BTN)
-    p.setColor(QPalette.ColorRole.ButtonText, _FG)
-    p.setColor(QPalette.ColorRole.BrightText, QColor(255, 100, 100))
-    p.setColor(QPalette.ColorRole.Highlight, _ACCENT)
-    p.setColor(QPalette.ColorRole.HighlightedText, _ACCENT_FG)
-    p.setColor(QPalette.ColorRole.PlaceholderText, _FG_PLACE)
-    p.setColor(QPalette.ColorRole.Link, _ACCENT)
-    p.setColor(QPalette.ColorRole.Mid, QColor(80, 80, 80))
-    p.setColor(QPalette.ColorRole.Light, QColor(70, 70, 70))
-    p.setColor(QPalette.ColorRole.Dark, QColor(25, 25, 25))
-    p.setColor(QPalette.ColorRole.Shadow, QColor(15, 15, 15))
-
-    # 禁用态
-    for role in (QPalette.ColorRole.Text, QPalette.ColorRole.ButtonText,
-                 QPalette.ColorRole.WindowText):
-        p.setColor(QPalette.ColorGroup.Disabled, role, _FG_DIS)
-    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, QColor(38, 38, 38))
-    p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Button, QColor(47, 47, 47))
-    return p
+def _render(template: str, colors: dict[str, str]) -> str:
+    return _TOKEN.sub(lambda m: colors[m[0]], template)
 
 
-# ---- 极简 QSS:不动 SpinBox/ComboBox 内部子控件,只补 palette 缺位 ----------
+def themed(widget, template: str):
+    """仅保存可信的样式模板。文字、文件路径和照片均不经过替换。"""
+    widget._theme_sheet = template
+    sheet = _render(template, _current)
+    if widget.styleSheet() != sheet:
+        widget.setStyleSheet(sheet)
 
-DARK_QSS = """
+
+def canvas(view):
+    view._theme_canvas = True
+    view.setBackgroundBrush(QColor(color(CANVAS)))
+
+
+def build_palette(colors=LIGHT) -> QPalette:
+    palette = QPalette()
+    for key, role in {
+        "Window": PAPER, "WindowText": INK, "Base": "@input",
+        "AlternateBase": SURFACE, "ToolTipBase": INK, "ToolTipText": PAPER,
+        "Text": INK, "Button": PAPER, "ButtonText": INK,
+        "BrightText": ON_PRIMARY, "Highlight": PRIMARY, "HighlightedText": ON_PRIMARY,
+        "PlaceholderText": INACTIVE, "Link": ACCENT, "Mid": "@edge",
+        "Accent": PRIMARY, "LinkVisited": ACTIVE_TEXT,
+        "Light": SURFACE, "Dark": "@shade", "Shadow": MUTED,
+    }.items():
+        palette.setColor(getattr(QPalette.ColorRole, key), QColor(colors[role]))
+    for key in ("Text", "WindowText", "ButtonText"):
+        palette.setColor(QPalette.ColorGroup.Disabled, getattr(QPalette.ColorRole, key),
+                         QColor(colors[INACTIVE]))
+    for role in (QPalette.ColorRole.Base, QPalette.ColorRole.Button):
+        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(colors[SURFACE]))
+    return palette
+
+
+_TEMPLATE = """
 * {
-    font-family: "Microsoft YaHei UI", "Segoe UI", "Helvetica Neue", sans-serif;
-    font-size: 12px;
+    font-family: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", sans-serif;
+    font-size: 14px;
+    color: @ink;
+    selection-background-color: @primary;
+    selection-color: @onPrimary;
 }
-
-QMainWindow, QWidget {
-    background-color: #2b2b2b;
+QWidget#rail, QWidget#gallery, QWidget#tools, QStackedWidget#pages, QDialog {
+    background: @paper;
 }
-
-/* ---------- TabWidget ---------- */
-QTabWidget::pane {
-    border: 1px solid #3a3a3a;
-    background: #2b2b2b;
-    top: -1px;
-}
-QTabBar { background: transparent; }
+QFrame#detailPopup { background: @paper; border: 1px solid @edge; }
+QWidget#detailFields { background: @paper; }
+QLabel { background: transparent; border: none; }
+QLabel#section { font-size: 17px; font-weight: 600; }
+QLabel#brand { font-size: 19px; font-weight: 700; color: @ink; }
+QLabel#muted { font-size: 13px; color: @muted; }
+QLabel#note { font-size: 12px; color: @muted; }
+QLabel#code { font-size: 29px; font-weight: 700; }
+QLabel#name { font-size: 16px; font-weight: 500; color: @secondary; }
+QLabel#file { font-size: 13px; color: @secondary; }
+QLabel#activeCount { font-size: 16px; font-weight: 600; color: @ink; }
+QFrame#rule { background: @border; border: none; max-height: 1px; min-height: 1px; }
+QWidget#stage { background: @canvas; }
+QWidget#previewBar { background: transparent; }
+QWidget#choice { background: @choice; border-radius: 8px; }
+QTabWidget::pane { border: none; border-top: 1px solid @border; background: @paper; }
+QTabWidget#modeTabs::pane { border-top: 1px solid @border; }
 QTabBar::tab {
-    background: #2b2b2b;
-    color: #b0b0b0;
-    padding: 8px 18px;
+    padding: 10px 12px;
     border: none;
-    min-width: 80px;
-}
-QTabBar::tab:hover { color: #ffffff; }
-QTabBar::tab:selected {
-    color: #ffffff;
-    border-bottom: 2px solid #f29429;
-}
-
-/* ---------- GroupBox ---------- */
-QGroupBox {
-    border: 1px solid #3a3a3a;
-    border-radius: 4px;
-    margin-top: 12px;
-    padding-top: 8px;
-    background-color: #2b2b2b;
-    color: #c8c8c8;
+    border-bottom: 3px solid transparent;
+    color: @muted;
     font-weight: 500;
 }
+QTabBar#modeBar::tab { font-size: 15px; min-height: 33px; padding: 10px 19px; }
+QTabBar::tab:hover { background: @subtle; color: @accent; }
+QTabBar::tab:focus { background: @active; }
+QTabBar::tab:selected { color: @accent; border-bottom-color: @accent; font-weight: 600; }
+QTabBar::tab:disabled { color: @inactive; }
+QGroupBox {
+    border: none;
+    border-top: 1px solid @border;
+    margin-top: 14px;
+    padding-top: 14px;
+    font-size: 15px;
+    font-weight: 600;
+}
 QGroupBox::title {
-    subcontrol-origin: margin;
-    subcontrol-position: top left;
-    left: 10px;
-    top: -2px;
-    padding: 0 6px;
-    background-color: #2b2b2b;
-    color: #c8c8c8;
+    subcontrol-origin: margin; subcontrol-position: top left;
+    top: 1px; padding: 0 9px 0 0; background: @paper; color: @ink;
 }
-
-/* ---------- PushButton(QPalette 覆盖不到圆角和 padding) ---------- */
 QPushButton {
-    border: 1px solid #4a4a4a;
-    border-radius: 3px;
-    padding: 5px 14px;
-    min-height: 22px;
+    background: @paper; color: @ink; border: 1px solid @edge;
+    border-radius: 6px; padding: 5px 11px; min-height: 21px;
+    font-weight: 500;
 }
-QPushButton:hover {
-    border-color: #f29429;
+QPushButton:hover { background: @subtle; border-color: @accent; color: @strong; }
+QPushButton:pressed { background: @pressShade; border-color: @accent; }
+QPushButton:checked { background: @active; color: @strong; border-color: @accent; }
+QPushButton:disabled { background: @surface; border-color: @border; color: @inactive; }
+QPushButton:focus { border: 1px solid @accent; background: @active; }
+QPushButton[role="quiet"], QPushButton[role="tool"], QPushButton[role="link"] {
+    padding: 4px 7px; font-size: 13px; color: @secondary; border: 1px solid transparent;
+    background: transparent;
 }
-QPushButton:disabled {
-    border-color: #3a3a3a;
+QPushButton[role="tool"] { padding: 3px 5px; min-width: 18px; }
+QPushButton[role="link"] { color: @accent; font-weight: 600; }
+QPushButton[role="quiet"]:hover, QPushButton[role="tool"]:hover, QPushButton[role="link"]:hover {
+    background: @active; color: @accent;
 }
-
-/* ---------- 输入框聚焦时的橙色高亮(palette 不管这个) ---------- */
+QPushButton[role="quiet"]:checked, QPushButton[role="tool"]:checked {
+    background: @paper; color: @accent;
+}
+QPushButton[role="quiet"]:focus, QPushButton[role="tool"]:focus, QPushButton[role="link"]:focus {
+    border: 1px solid @accent; background: @active;
+}
+QPushButton[role="quiet"]:disabled, QPushButton[role="tool"]:disabled, QPushButton[role="link"]:disabled {
+    background: transparent; color: @inactive;
+}
+QPushButton[role="segment"] {
+    padding: 5px 6px; min-height: 23px; color: @secondary; background: transparent;
+    border-radius: 6px; border: 1px solid transparent;
+}
+QPushButton[role="segment"]:hover { background: @subtle; }
+QPushButton[role="segment"]:checked {
+    border-color: @accent; background: @selected; color: @accent; font-weight: 600;
+}
+QPushButton[role="segment"]:disabled:!checked { color: @inactive; }
+QPushButton[role="segment"]:focus { border: 2px solid @strong; }
+QPushButton[role="primary"], QPushButton#shutter {
+    color: @onPrimary; background: @primary; font-weight: 600; border: 1px solid @primary;
+}
+QPushButton#shutter { font-size: 20px; min-height: 44px; max-height: 44px; border-radius: 9px; }
+QPushButton[role="primary"]:hover, QPushButton#shutter:hover {
+    background: @hover; border-color: @hover;
+}
+QPushButton[role="primary"]:pressed, QPushButton#shutter:pressed { background: @pressed; border-color: @pressed; }
+QPushButton[role="primary"]:focus, QPushButton#shutter:focus { border: 2px solid @focus; }
+QPushButton[role="primary"]:focus:hover, QPushButton#shutter:focus:hover,
+QPushButton[role="primary"]:focus:pressed, QPushButton#shutter:focus:pressed { border: 2px dashed white; }
+QPushButton[role="primary"]:disabled, QPushButton#shutter:disabled {
+    background: @disabled; border: 1px solid @border; color: @muted;
+}
+QPushButton[role="danger"] { color: @onPrimary; background: @danger; border-color: @danger; }
+QPushButton[role="danger"]:hover { background: @dangerhover; border-color: @dangerhover; }
+QPushButton[role="danger"]:pressed { background: @dangerpressed; }
+QPushButton[role="danger"]:focus { border: 2px dashed white; }
+QPushButton[role="danger"]:disabled { background: @dangerDim; color: @dangerInk; border-color: @dangerLine; }
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+    background: @input; border: 1px solid @edge; padding: 4px 7px;
+    color: @ink; min-height: 22px; border-radius: 5px;
+}
+QComboBox { padding-right: 12px; }
+ChoiceBox::drop-down { border: none; width: 20px; background: transparent; }
+IntegerBox::up-button, IntegerBox::down-button, DecimalBox::up-button, DecimalBox::down-button { border: none; width: 18px; background: transparent; }
+IntegerBox::up-button:hover, IntegerBox::down-button:hover, DecimalBox::up-button:hover, DecimalBox::down-button:hover { background: @active; }
+QAbstractSpinBox { padding-right: 16px; }
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
-    border: 1px solid #f29429;
+    border: 1px solid @accent; background: @inputFocus;
 }
-
-/* ---------- ListWidget 行间距等(配色走 palette) ---------- */
-QListWidget {
-    border: 1px solid #3a3a3a;
-    border-radius: 3px;
-    padding: 2px;
-    outline: 0;
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {
+    background: @surface; border-color: @border; color: @muted;
 }
-QListWidget::item { padding: 4px 6px; }
-
-/* ---------- StatusBar ---------- */
-QStatusBar {
-    background-color: #232323;
-    color: #b0b0b0;
-    border-top: 1px solid #3a3a3a;
+QCheckBox { spacing: 8px; }
+QCheckBox::indicator:unchecked { background: @paper; border: 1px solid @edge; border-radius: 2px; }
+QCheckBox::indicator:unchecked:focus, QCheckBox::indicator:unchecked:hover {
+    background: @active; border-color: @accent;
 }
-QStatusBar QLabel {
-    color: #b0b0b0;
-    padding: 0 8px;
+QCheckBox::indicator:unchecked:disabled { background: @surface; border-color: @edge; }
+QCheckBox:focus { color: @strong; background: @active; }
+QCheckBox:disabled { color: @inactive; }
+QComboBox QAbstractItemView, QListWidget {
+    border: 1px solid @edge; background: @paper; color: @ink;
+    selection-background-color: @active; selection-color: @strong;
 }
-
-/* ---------- TabWidget Pane 与 Tab 衔接 ---------- */
-QTabWidget > QWidget { background: #2b2b2b; }
-
-/* ---------- ComboBox 下拉列表(覆盖 palette,避免选中项黑字) ---------- */
-QComboBox QAbstractItemView {
-    background-color: #2b2b2b;
-    color: #d8d8d8;
-    selection-background-color: #4a4a4a;
-    selection-color: #ffffff;
-    border: 1px solid #4a4a4a;
-    outline: 0;
-}
-QComboBox QAbstractItemView::item {
-    min-height: 24px;
-    padding: 4px 8px;
-    color: #d8d8d8;
-}
-QComboBox QAbstractItemView::item:selected,
-QComboBox QAbstractItemView::item:hover {
-    background-color: #4a4a4a;
-    color: #ffffff;
-}
-
-/* ---------- ToolTip ---------- */
-QToolTip {
-    background-color: #353535;
-    color: #e0e0e0;
-    border: 1px solid #4a4a4a;
-    padding: 4px 8px;
-}
+QListWidget { padding: 2px; border-radius: 6px; }
+QListWidget::item { padding: 6px; }
+QComboBox QAbstractItemView::item { padding: 4px 6px; min-height: 22px; }
+QScrollArea { background: transparent; border: none; }
+QScrollBar:vertical { width: 9px; background: transparent; margin: 0; }
+QScrollBar::handle:vertical { background: @edge; border-radius: 4px; min-height: 28px; }
+QScrollBar::handle:vertical:hover { background: @muted; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QSplitter::handle { background: @border; }
+QSplitter::handle:hover { background: @accent; }
+QStatusBar { border-top: 1px solid @border; background: @status; font-size: 12px; color: @muted; }
+QStatusBar::item { border: none; }
+QStatusBar QLabel { color: @muted; padding: 0 8px; font-size: 12px; }
+QToolTip { color: @paper; background: @ink; padding: 6px 9px; border: none; }
 """
+
+
+QSS = _render(_TEMPLATE, LIGHT)
+DARK_QSS = _render(_TEMPLATE, DARK)
+
+
+def build_dark_palette():
+    return build_palette(DARK)
+
+
+def apply_modern(app, *, dark: bool):
+    """在 Qt 主线程原位换色。自绘项之后按当前角色取色，不重置拍摄控件。"""
+    global _current
+    _current = DARK if dark else LIGHT
+    app.setPalette(build_palette(_current))
+    app.setStyleSheet(DARK_QSS if dark else QSS)
+    from .controls import set_symbol
+    for widget in app.allWidgets():
+        if hasattr(widget, "_theme_sheet"):
+            themed(widget, widget._theme_sheet)
+        if hasattr(widget, "_theme_symbol"):
+            set_symbol(widget, *widget._theme_symbol)
+        if hasattr(widget, "_theme_canvas"):
+            canvas(widget)

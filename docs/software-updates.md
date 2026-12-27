@@ -13,15 +13,15 @@
 
 ## 发行维护者
 
-1. 在 `core/build_info.py` 设置递增的数字版本，如 `2.10` 或 `2.9.1`，同时更新安装说明和变更记录。不要重新签发已公开的同名版本。
+1. 在 `core/build_info.py` 设置递增的数字版本，如 `3.0` 或 `3.0.1`，同时更新安装说明和变更记录。不要重新签发已公开的同名版本。
 2. 从公开客户端分支运行 `Build and release`，首次构建时留空两个输入。测试和打包完成后，核对构建提交、Windows 启停、运行依赖、许可、程序文件清单、构建产物摘要。下载 `RGB_Capture-windows-x86_64`，解压外层构建产物。
 3. 在可信的发行机器上签名。签名私钥独立保存在源码树外，不要交给 CI，不要复用设备签发或设备身份密钥。使用与构建相同的源码和 Python 依赖运行以下命令。
 
 ```sh
-python scripts/sign_update.py /path/to/RGB_Capture-v2.10-windows-x86_64.zip --key /private/path/update-ed25519.key
+python scripts/sign_update.py /path/to/RGB_Capture-v3.0-windows-x86_64.zip --key /private/path/update-ed25519.key
 ```
 
-4. 对同一个提交再次运行该工作流，`signed_run` 使用上一步构建的 GitHub Actions 运行编号，`signature` 填入 `.zip.sig` 文件的 128 位十六进制表示。该输入是公开的分离签名。此模式只验收原始包，不重新打包。Windows 测试从摘要固定的 2.9 公开发行包开始，用原包自带的更新器和清单运行签名包替换、启动及数据保护测试。
+4. 对同一个提交再次运行该工作流，`signed_run` 使用上一步构建的 GitHub Actions 运行编号，`signature` 填入 `.zip.sig` 文件的 128 位十六进制表示。该输入是公开的分离签名。此模式只验收原始包，不重新打包。Windows 测试分别从摘要固定的 2.9 和 2.10 公开发行包开始，用原包自带的更新器和清单运行签名包替换、启动及数据保护测试。
 5. 验收通过后，发布稳定标签对应的 ZIP、`.zip.sha256` 和 `.zip.sig`，设置为最新正式版。标签重建只会保留现有发行版或创建草稿。应保证最终附件就是经过测试的那一份。
 
 ## 验证范围

@@ -23,7 +23,7 @@ def install_blocked(window) -> str:
     if window.reporter.failed_local:
         return "本地统计队列写入失败，请检查磁盘并重试同步"
     if window.pipeline.has_failures:
-        return "有保存失败的照片，请先在照片带重试"
+        return "有保存失败的照片，请先在照片栏重试"
     if window.handoff.active:
         return "相机正在切页，请等切换完成"
     if window.pipeline.pending_count or any(
@@ -48,8 +48,9 @@ class UpdateController(QObject):
                           and ROOT_USER.joinpath(EXE).is_file())
         self.settings = QSettings("Wheat", "RGB_Capture")
         self.button = QPushButton("检查更新")
+        self.button.setProperty("role", "link")
         self.button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.button.setToolTip(f"当前版本 {APP_VERSION} · 从 GitHub 获取正式版")
+        self.button.setToolTip(f"当前版本 {APP_VERSION}\n从 GitHub 获取正式版")
         self.button.clicked.connect(self.show)
         window.statusBar().addPermanentWidget(self.button)
         self.busy = self.stopped = False
@@ -71,7 +72,7 @@ class UpdateController(QObject):
         layout = QVBoxLayout(box)
         layout.setContentsMargins(22, 18, 22, 18)
         layout.setSpacing(12)
-        heading = QLabel(f"RGB Capture   ·   当前版本 {APP_VERSION}")
+        heading = QLabel(f"RGB Capture  当前版本 {APP_VERSION}")
         heading.setStyleSheet("font-size: 18px; font-weight: 600;")
         layout.addWidget(heading)
         self.message = QLabel()
@@ -94,6 +95,7 @@ class UpdateController(QObject):
         self.close_btn = QPushButton("关闭")
         self.close_btn.clicked.connect(box.reject)
         self.action = QPushButton()
+        self.action.setProperty("role", "primary")
         self.action.clicked.connect(self._clicked)
         row.addStretch()
         for button in (self.close_btn, self.action):

@@ -8,7 +8,6 @@ from pathlib import Path
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
-    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -23,6 +22,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .style import themed
+from .style import ACCENT, ACTIVE_BG, MUTED, PRIMARY
+from .controls import ChoiceBox, InfoButton, label
 from core.device_auth import DeviceError, number
 
 
@@ -58,22 +60,28 @@ class DeviceDialog(QDialog):
         self.reporter = reporter
         self.device = reporter.device
         self.setWindowTitle("拍照设备授权")
-        self.setMinimumWidth(528)
+        self.setMinimumWidth(564)
         self._rendered = None
         self._refreshing = False
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 16)
         layout.setSpacing(12)
         self.status = _label()
-        self.status.setStyleSheet("font-size: 13px; font-weight: 600;")
-        layout.addWidget(self.status)
-        self.online = QGroupBox("新电脑 · 联网申请")
+        self.status.setStyleSheet("font-size: 16px; font-weight: 600;")
+        heading = QHBoxLayout()
+        self.device_info = InfoButton("设备信息", selectable=True)
+        heading.addWidget(self.status, 1)
+        heading.addWidget(self.device_info)
+        layout.addLayout(heading)
+        self.online = QGroupBox("新电脑联网申请")
         online = QVBoxLayout(self.online)
         self.message = _label()
         online.addWidget(self.message)
         self.code = _label()
         self.code.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.code.setStyleSheet(
-            "font-size: 26px; font-weight: 700; color: #ffc15c; padding: 4px;"
+        themed(self.code,
+            f"font-size: 32px; font-weight: 700; color: {ACCENT}; padding: 9px; "
+            f"background: {ACTIVE_BG}; border-radius: 8px;"
         )
         self.code.setAccessibleName("本机核对码")
         online.addWidget(self.code)
@@ -83,9 +91,7 @@ class DeviceDialog(QDialog):
         self.station.setAccessibleName("设备名称")
         self.station.setMaxLength(24)
         self.apply_button = QPushButton("联网申请")
-        self.apply_button.setStyleSheet(
-            "QPushButton:enabled {background: #f29429; color: #1b1b1b; font-weight: 600;}"
-        )
+        self.apply_button.setProperty("role", "primary")
         self.cancel_button = QPushButton("撤回申请")
         self.apply_button.clicked.connect(self.apply_online)
         self.cancel_button.clicked.connect(self.withdraw)
@@ -97,7 +103,7 @@ class DeviceDialog(QDialog):
         self.hint = _label()
         online.addWidget(self.hint)
         layout.addWidget(self.online)
-        layout.addWidget(_label("离线申请与授权维护"))
+        layout.addWidget(label("离线申请与授权维护", "section"))
         controls = QHBoxLayout()
         layout.addLayout(controls)
         self.export = QPushButton("导出申请")
@@ -114,7 +120,8 @@ class DeviceDialog(QDialog):
         self.notice = _label(
             "密钥由当前 Windows 账号保管。换电脑或换 Windows 账号需重新申请。"
         )
-        self.notice.setMinimumHeight(46)
+        self.notice.setObjectName("muted")
+        self.notice.setMinimumHeight(40)
         layout.addWidget(self.notice)
         if reporter.outbox.legacy_waiting():
             old = QPushButton("补传旧版个人密钥记录…")
@@ -162,7 +169,7 @@ class DeviceDialog(QDialog):
         self.describe()
         self.online.setVisible(not self.device.enrolled)
         self.message.setText(
-            view.message or "申请后，将电脑显示的核对码告诉管理员，无需传文件。"
+            view.message or "提交后，请把核对码告诉管理员。"
         )
         self.code.setVisible(bool(view.code))
         self.code.setText(f"{view.code[:4]}  {view.code[4:]}" if view.code else "")
@@ -175,7 +182,7 @@ class DeviceDialog(QDialog):
         self.refresh.setEnabled(not self._refreshing and not view.active)
         if view.code:
             self.hint.setText(
-                f"申请有效至 {view.deadline}。请保持软件运行，无需反复提交。"
+                f"申请有效至 {view.deadline}。请保持软件运行。"
             )
         elif view.active:
             self.hint.setText("如果审批已完成，撤回不会吊销已签发的授权。")
@@ -188,7 +195,7 @@ class DeviceDialog(QDialog):
         try:
             self.device.check()
             status = (
-                f"{self.device.label} · 有效期至 {self.device.expiry:%Y-%m-%d %H:%M}"
+                f"{self.device.label}（有效期至 {self.device.expiry:%Y-%m-%d %H:%M}）"
             )
         except DeviceError as exc:
             status = (
@@ -196,8 +203,9 @@ class DeviceDialog(QDialog):
             )
             if not self.device.device_id and not self.device.credential_error:
                 status = "本机尚未授权"
-        if self.device.device_id:
-            status += f"\n设备编号  {self.device.device_id}\n公钥指纹  {self.device.fingerprint}"
+        self.device_info.set_details((
+            ("设备编号", self.device.device_id), ("公钥指纹", self.device.fingerprint),
+        ) if self.device.device_id else ())
         self.status.setText(status)
 
     def export_request(self):
@@ -307,23 +315,22 @@ class Registration(QWidget):
         self._local = False
         self.name = QLineEdit()
         self.name.setMaxLength(160)
-        self.name.setStyleSheet("QLineEdit:disabled {color: #e4e4e4;}")
         self.name.setFixedWidth(120)
         self.name.setPlaceholderText("输入完整姓名")
         self.name.setAccessibleName("拍摄人姓名")
         self.confirm = QPushButton("登记")
         self.manage = QPushButton("设备授权")
-        self.manage.setFixedWidth(116)
-        self.confirm.setFixedWidth(84)
+        self.manage.setMinimumWidth(78)
+        self.confirm.setMinimumWidth(78)
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(5)
-        row.addWidget(QLabel("拍摄人"))
+        row.addWidget(label("拍摄人"))
         for control in (self.name, self.confirm, self.manage):
             row.addWidget(control)
-        self.setStyleSheet(
-            "QPushButton, QLineEdit {min-height: 19px; padding: 2px 6px;}"
-        )
+        self.setStyleSheet("QPushButton {padding: 4px 6px;} QLineEdit {padding: 4px 8px;}")
+        self.manage.setAccessibleName("设备授权")
+        self.manage.setProperty("role", "quiet")
         self.name.textChanged.connect(self.clear_person)
         self.name.returnPressed.connect(self.submit)
         self.confirm.clicked.connect(self.submit)
@@ -353,14 +360,14 @@ class Registration(QWidget):
                 else "设备授权…"
             )
             self.manage.setToolTip(view.message or str(exc))
-            self.manage.setStyleSheet("color: #ffc15c;")
+            themed(self.manage, f"color: white; background: {PRIMARY}; font-weight: 600;")
         else:
             expires = self.device.expiry
-            self.manage.setText(f"已授权 {expires:%m/%d} 止")
+            self.manage.setText("已授权")
             self.manage.setToolTip(
-                f"{self.device.label} · 有效期至 {expires:%Y-%m-%d %H:%M}\n点击查看设备授权"
+                f"{self.device.label}\n有效期至 {expires:%Y-%m-%d %H:%M}\n点击查看设备授权"
             )
-            self.manage.setStyleSheet("color: #97dcaf;")
+            themed(self.manage, f"color: {MUTED}; font-size: 13px;")
 
     def source_changed(self, local, database):
         self._local, self._database = local, database
@@ -370,7 +377,10 @@ class Registration(QWidget):
         self._generation += 1
         self.person = None
         self.confirm.setText("登记")
-        self.confirm.setStyleSheet("")
+        self.confirm.setAccessibleName("登记")
+        themed(self.confirm, "")
+        self.confirm.setMinimumWidth(78)
+        self.name.setToolTip("")
         self.confirm.setToolTip("完整姓名精确匹配，姓名仅用于自报拍摄人")
         self.changed.emit()
 
@@ -410,11 +420,11 @@ class Registration(QWidget):
         layout.addWidget(
             _label("存在同名拍摄人。请核对入学年份和拍摄编号，无法确认时请取消。")
         )
-        options = QComboBox()
+        options = ChoiceBox()
         options.addItem("请选择拍摄人", None)
         for p in people:
-            year = f" · {p['year']} 年入学" if p["year"] else ""
-            options.addItem(f"{p['display_name']}{year} · {number(p['id'])}", p)
+            year = f"（{p['year']} 年入学）" if p["year"] else ""
+            options.addItem(f"{p['display_name']}{year}  {number(p['id'])}", p)
         layout.addWidget(options)
         keys = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -434,7 +444,9 @@ class Registration(QWidget):
         generation, name = self._query
         self.confirm.setEnabled(True)
         self.confirm.setText("登记")
-        self.confirm.setStyleSheet("")
+        self.confirm.setAccessibleName("登记")
+        themed(self.confirm, "")
+        self.confirm.setMinimumWidth(78)
         self._query = None
         if self._generation != generation:
             return
@@ -444,9 +456,20 @@ class Registration(QWidget):
         person = candidates[0] if len(candidates) == 1 else self._choose(candidates)
         if person is None or self._generation != generation:
             return
-        self.person = {"id": person["id"], "display_name": name}
-        self.confirm.setText("✓ " + number(person["id"]))
-        self.confirm.setStyleSheet("color: #97dcaf;")
-        self.confirm.setToolTip(f"{name} · {number(person['id'])}，点击更换拍摄人")
-        self.name.clearFocus()
+        self.display_person({"id": person["id"], "display_name": name})
         self.changed.emit()
+
+    def display_person(self, person):
+        """展示当前会话已登记的身份，不重新查询，也不重复发送变更通知。"""
+        self.person = person
+        name = person["display_name"]
+        identifier = number(person["id"])
+        # 长编号保留完整内容。姓名框与提示中仍能核对是谁。
+        self.confirm.setText(identifier + "  更换" if len(identifier) <= 5 else identifier)
+        self.confirm.setAccessibleName(f"{identifier}，更换拍摄人")
+        themed(self.confirm, f"color: {ACCENT}; font-size: 13px;")
+        self.confirm.setMinimumWidth(max(78, self.confirm.sizeHint().width()))
+        self.confirm.setToolTip(f"{name}（{number(person['id'])}）\n点击更换拍摄人")
+        self.name.setToolTip(name)
+        self.name.setCursorPosition(0)
+        self.name.clearFocus()

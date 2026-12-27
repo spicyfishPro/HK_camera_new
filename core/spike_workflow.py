@@ -29,6 +29,13 @@ class StepStatus(Enum):
 
 # 默认相位(麦穗:正/反两张)。籽粒用 ("",) 表示"每个重复一张、无正反"。
 DEFAULT_SIDES: tuple[str, ...] = ("front", "side")
+MAX_REPS = 20
+
+
+def validate_reps(value: int) -> int:
+    if type(value) is not int or not 1 <= value <= MAX_REPS:
+        raise ValueError(f"Rep 数应为 1 到 {MAX_REPS} 的整数")
+    return value
 
 
 @dataclass
@@ -77,6 +84,8 @@ class SpikeWorkflow:
         self._cur: int = -1   # 当前 step 在 _steps 中的索引;-1 表示未启动
         self._start_idx: int = 0  # 用户选定的起点索引;is_complete 只看起点及之后
         self._active: bool = False
+        # 单张重拍暂时借用一个已保存的位置，记住原图和中断前的下一张。
+        self._single: tuple[Step, int, StepStatus] | None = None
         self.session_id = uuid4().hex
 
     # ---------- 配置 / 启动 ----------
@@ -91,13 +100,13 @@ class SpikeWorkflow:
     ) -> None:
         if not prefix or not prefix.strip():
             raise ValueError("prefix 不能为空")
-        if total < 1:
-            raise ValueError("total 必须 >= 1")
+        validate_reps(total)
         if not sides:
             raise ValueError("sides 不能为空")
         idx = _step_index(start_rep, start_side, total, sides)
 
         self._prefix = prefix
+        self._single = None
         self.session_id = uuid4().hex
         self._total = total
         self._sides = tuple(sides)
@@ -114,6 +123,7 @@ class SpikeWorkflow:
         self._active = True
 
     def reset(self) -> None:
+        self._single = None
         self._prefix = ""
         self._total = 0
         self._sides = DEFAULT_SIDES
@@ -168,7 +178,7 @@ class SpikeWorkflow:
         (灰/PENDING)也不应阻止"本次任务完成"的判定,否则会永远完不成、
         前缀也永远不自动清空。
         """
-        if not self._active or not self._steps:
+        if not self._active or not self._steps or self._single:
             return False
         return all(
             s.status in (StepStatus.PASSED, StepStatus.SKIPPED)
@@ -200,6 +210,71 @@ class SpikeWorkflow:
     def missing(self) -> list[Step]:
         return [s for s in self._steps
                 if not s.selected_retake and s.status not in (StepStatus.SKIPPED, StepStatus.PASSED)]
+
+    @property
+    def single_retake(self) -> bool:
+        return self._single is not None
+
+    def require_idle(self) -> None:
+        if not self.active or self.retaking:
+            raise ValueError("请先确认当前行并完成或取消重拍")
+        if any(s.status in (StepStatus.SAVING, StepStatus.SAVE_FAILED)
+               or (s.status == StepStatus.CURRENT and s.capture_id) for s in self._steps):
+            raise ValueError("请先完成本行照片的保存")
+
+    def select_single_retake(self, rep: int, side: str) -> None:
+        """只重拍已保存的一格，可在中途或拍满后进入。选中时不改变磁盘。"""
+        self.require_idle()
+        index = _step_index(rep, side, self._total, self._sides)
+        original = self._steps[index]
+        if original.status not in (StepStatus.PASSED, StepStatus.SKIPPED):
+            raise ValueError("只能重拍本行已保存的照片")
+        self._single = (original, self._cur, self._steps[self._cur].status)
+        current = self.current_step()
+        if current:
+            current.status = StepStatus.PENDING
+        self.session_id = uuid4().hex
+        self._cur = index
+        self._steps[index] = Step(rep, side, StepStatus.CURRENT,
+                                  overwrite_allowed=True, selected_retake=True)
+
+    def _finish_single(self, *, cancel: bool) -> None:
+        original, previous, status = self._single
+        if cancel:
+            self._steps[self._cur] = original
+            self.session_id = uuid4().hex
+        if status in (StepStatus.CURRENT, StepStatus.FAILED):
+            self._steps[previous].status = status
+        self._cur = previous
+        self._single = None
+
+    def cancel_single_retake(self) -> None:
+        step = self.current_step()
+        if not self._single or step is None or step.capture_id:
+            raise ValueError("正在拍摄或保存，不能取消重拍")
+        self._finish_single(cancel=True)
+
+    def resize(self, total: int, existing: set[tuple[int, str]]) -> None:
+        """按目标范围重新核对已有文件。保留本次已保存位置的评分，不移动或删除文件。"""
+        validate_reps(total)
+        self.require_idle()
+        old = {(s.rep, s.side): s for s in self._steps}
+        steps = []
+        for rep in range(1, total + 1):
+            for side in self._sides:
+                key = (rep, side)
+                if key not in existing:
+                    steps.append(Step(rep, side))
+                elif key in old and old[key].status == StepStatus.PASSED:
+                    steps.append(old[key])
+                else:
+                    steps.append(Step(rep, side, StepStatus.SKIPPED))
+        self._total, self._steps = total, steps
+        self._start_idx = 0
+        self._cur = next((i for i, s in enumerate(steps) if s.status == StepStatus.PENDING), 0)
+        if steps[self._cur].status == StepStatus.PENDING:
+            steps[self._cur].status = StepStatus.CURRENT
+        self.session_id = uuid4().hex
 
     def select_retakes(self, positions: set[tuple[int, str]]) -> None:
         """仅完整一套可以进入多选重拍。每个获准位置只替换一次，按原顺序推进。"""
@@ -247,7 +322,7 @@ class SpikeWorkflow:
             step.quality_passed = passed
             step.score = score
             step.status = StepStatus.SAVING if passed else StepStatus.FAILED
-            if passed and first_quality and self._steps[self._cur] is step:
+            if passed and first_quality and not self._single and self._steps[self._cur] is step:
                 nxt = self._cur + 1
                 while nxt < len(self._steps) and self._steps[nxt].status in (
                         StepStatus.SKIPPED, StepStatus.PASSED, StepStatus.SAVING):
@@ -260,6 +335,8 @@ class SpikeWorkflow:
             if step.quality_passed:
                 step.overwrite_allowed = step.selected_retake = False
             step.status = StepStatus.PASSED if step.quality_passed else StepStatus.FAILED
+            if self._single and step.quality_passed and self._steps[self._cur] is step:
+                self._finish_single(cancel=False)
         if save_failed:
             step.status = StepStatus.SAVE_FAILED
         return True
@@ -267,6 +344,8 @@ class SpikeWorkflow:
     def on_pass(self, score: float) -> bool:
         """当前格变 PASSED,推进到下一格。
         返回:还有下一格 = True;已是最后一格(整体完成) = False。"""
+        if self._single:
+            raise RuntimeError("单张重拍须等待保存结果")
         if not self._active or self._cur < 0:
             return False
         self._steps[self._cur].status = StepStatus.PASSED
@@ -318,7 +397,9 @@ class SpikeWorkflow:
         """
         if not self._active:
             return
-        for s in self._steps:
+        for i, s in enumerate(self._steps):
+            if self._single and i == self._single[1]:
+                continue
             if s.selected_retake or s.status in (StepStatus.PASSED, StepStatus.FAILED, StepStatus.CURRENT,
                             StepStatus.SAVING, StepStatus.SAVE_FAILED):
                 continue

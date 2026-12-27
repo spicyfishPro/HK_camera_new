@@ -14,7 +14,7 @@ _ROOT = Path(__file__).resolve().parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from PyQt6.QtCore import QTimer  # noqa: E402
+from PyQt6.QtCore import QSettings, QTimer  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from core.paths import ROOT_USER  # noqa: E402
@@ -23,7 +23,6 @@ from core.update_install import acknowledge_startup, discard_download  # noqa: E
 from core.logger import setup_logging  # noqa: E402
 from core.camera import CameraError, init_sdk, finalize_sdk  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
-from ui.style import DARK_QSS, build_dark_palette  # noqa: E402
 
 
 def main() -> int:
@@ -37,14 +36,11 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    app.setPalette(build_dark_palette())
-    app.setStyleSheet(DARK_QSS)
-
-    win = MainWindow()
+    win = MainWindow(settings=QSettings("Wheat", "RGB_Capture"))
     win.show()
     if camera_problem:
         win._cancel_auto_connect()
-        win.set_right_status("未加载相机组件 · 请按安装说明安装 MVS 开发套件并重启，仍可办理设备授权")
+        win.set_right_status("未加载相机组件，请按安装说明安装 MVS 开发套件并重启，仍可办理设备授权")
         win.statusBar().setToolTip(camera_problem)
     def confirm_start():
         stage = acknowledge_startup(ROOT_USER, sys.argv[1:])

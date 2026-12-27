@@ -34,13 +34,16 @@ class CaptureUiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
-        from ui.style import DARK_QSS
+        from ui.style import QSS
         cls.previous_style = cls.app.styleSheet()
-        cls.app.setStyleSheet(DARK_QSS)
+        # 其他用例可能已经打开过主窗口，对同一份 QSS 不重复触发全局重绘。
+        if cls.previous_style != QSS:
+            cls.app.setStyleSheet(QSS)
 
     @classmethod
     def tearDownClass(cls):
-        cls.app.setStyleSheet(cls.previous_style)
+        if cls.app.styleSheet() != cls.previous_style:
+            cls.app.setStyleSheet(cls.previous_style)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -70,6 +73,9 @@ class CaptureUiTests(unittest.TestCase):
         self.widget._stream = None
         self.widget.shutdown()
         self.widget.close()
+        self.widget.deleteLater()
+        from PyQt6.QtCore import QEvent
+        self.app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.temp.cleanup()
 
     def test_end_to_end_two_views_while_encoder_blocked(self):
@@ -217,6 +223,7 @@ class CaptureUiTests(unittest.TestCase):
             self.gate.set()
             pump(lambda: window.pipeline.pending_count == 0)
             window.close()
+            window.deleteLater()
 
     def test_thumbnail_labels_fit_small_window_and_collapse(self):
         from PyQt6.QtWidgets import QScrollArea

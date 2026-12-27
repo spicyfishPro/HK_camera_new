@@ -126,6 +126,22 @@ class RowStorage:
     extension: str
     notice: str = ''
 
+    def photo_path(self, rep: int, side: str) -> Path:
+        suffix = "_" + side if side else ""
+        return self.folder / f"{self.prefix}_Rep{rep}{suffix}.{self.extension}"
+
+    def existing(self, positions) -> set[tuple[int, str]]:
+        found = set()
+        for key in positions:
+            path = self.photo_path(*key)
+            if path.is_symlink():
+                raise StorageError("发现同名符号链接，请核对目录后重试")
+            if path.is_file():
+                found.add(key)
+            elif path.exists():
+                raise StorageError(f"{path.name} 不是照片文件，请核对目录")
+        return found
+
 
 def prepare_row_storage(root: Path, *, info, mode: str, extension: str, reserve=True) -> RowStorage:
     """预览只读推算路径。首张通过核验后再加锁预留，调用方须核对路径未变。"""

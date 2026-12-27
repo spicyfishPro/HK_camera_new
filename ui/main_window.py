@@ -4,9 +4,14 @@ from __future__ import annotations
 import logging
 import time
 
-from PyQt6.QtGui import QGuiApplication
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtWidgets import QMainWindow, QTabWidget, QLabel, QStatusBar
+from PyQt6.QtGui import QGuiApplication, QIcon
+from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtWidgets import QApplication, QHBoxLayout, QLabel, QMainWindow, QTabWidget, QStatusBar, QWidget
+
+from .appearance import AppearanceMenu, NAMES, PREFERENCE, install, preferred
+from .classic.tag_source_bar import TagSourceBar as ClassicTagSourceBar
+from .controls import FittingLabel, glyph, icon, label
+from .style import ACCENT, MUTED
 
 from .capture_widget import CaptureWidget
 from .camera_handoff import CameraHandoff
@@ -24,8 +29,11 @@ log = logging.getLogger(__name__)
 
 class MainWindow(QMainWindow):
     capture_event = pyqtSignal(object)
-    def __init__(self, *, reporter=None):
+    def __init__(self, *, reporter=None, settings=None):
         super().__init__()
+        self._preferences = settings
+        self.appearance = preferred(settings)
+        install(self.appearance)
         self.setWindowTitle(f"RGB Capture {APP_VERSION}")
         # 自适应屏幕:取可用区域的 90%(上限 1600×900),不超过屏幕,居中。
         # 控制栏已包进滚动区,矮屏也能完整访问所有控件。
@@ -33,10 +41,14 @@ class MainWindow(QMainWindow):
         self._fit_to_screen()
 
         self.tabs = QTabWidget()
+        self.tabs.setObjectName("modeTabs")
+        self.tabs.tabBar().setObjectName("modeBar")
         self.reporter = reporter if reporter is not None else SyncService(ROOT_USER / 'capture-progress', device=DeviceClient())
         self.pipeline = CapturePipeline(self.capture_event.emit, primary_saved=self.reporter.record)
-        self.wheat_tab = CaptureWidget(mode="wheat", pipeline=self.pipeline, reporter=self.reporter)
-        self.grain_tab = CaptureWidget(mode="grain", pipeline=self.pipeline, reporter=self.reporter)
+        self.wheat_tab = CaptureWidget(mode="wheat", pipeline=self.pipeline, reporter=self.reporter,
+                                       classic=self.classic, preferences=settings)
+        self.grain_tab = CaptureWidget(mode="grain", pipeline=self.pipeline, reporter=self.reporter,
+                                       classic=self.classic, preferences=settings)
         self.capture_event.connect(self.wheat_tab._on_pipeline_event)
         self.capture_event.connect(self.grain_tab._on_pipeline_event)
         self._close_timer = QTimer(self)
@@ -50,21 +62,15 @@ class MainWindow(QMainWindow):
         )
         self.tabs.addTab(self.wheat_tab, "麦穗采集")
         self.tabs.addTab(self.grain_tab, "籽粒采集")
-        self.tag_source = TagSourceBar(ROOT_USER, reporter=self.reporter)
-        self.tabs.setCornerWidget(self.tag_source)
-        self.tag_source.changed.connect(self._apply_tag_source)
+        self.brand = None
+        self._make_header()
         for tab in (self.wheat_tab, self.grain_tab):
             tab.tag_lock_changed.connect(self._refresh_tag_lock)
         self.setCentralWidget(self.tabs)
         if self.tag_source.registration:
             self._apply_tag_source()
 
-        bar = QStatusBar()
-        self.setStatusBar(bar)
-        self._right_status = QLabel("")
-        self._right_status.setStyleSheet("color: #f29429; font-weight: 500;")
-        bar.addPermanentWidget(self._right_status)
-        bar.showMessage("准备就绪")
+        self._make_status_bar()
 
         self._startup_started = False
         self._auto_connect_active = False
@@ -83,6 +89,106 @@ class MainWindow(QMainWindow):
             tab.device_control_requested.connect(self._cancel_auto_connect)
         self.handoff = CameraHandoff(self)
         self.updates = UpdateController(self)
+        self.appearance_menu = AppearanceMenu(self)
+
+    @property
+    def classic(self):
+        return self.appearance == "classic"
+
+    def _tab_icons(self):
+        for index, symbol in enumerate(("wheat", "grain")):
+            if self.classic:
+                self.tabs.setTabIcon(index, QIcon())
+                continue
+            tab_icon = QIcon(icon(symbol, MUTED, 21))
+            active = icon(symbol, ACCENT, 21).pixmap(QSize(21, 21), 2.0)
+            tab_icon.addPixmap(active, QIcon.Mode.Normal, QIcon.State.On)
+            self.tabs.setTabIcon(index, tab_icon)
+
+    def _make_header(self, source=None):
+        if self.classic:
+            if self.brand:
+                self.tabs.setCornerWidget(None, Qt.Corner.TopLeftCorner)
+                self.brand.deleteLater()
+                self.brand = None
+            self.tag_source = source or ClassicTagSourceBar(ROOT_USER, reporter=self.reporter)
+        else:
+            self.tabs.setIconSize(QSize(21, 21))
+            self.brand = QWidget()
+            trademark = QHBoxLayout(self.brand)
+            trademark.setContentsMargins(18, 12, 24, 12)
+            trademark.setSpacing(9)
+            trademark.addWidget(glyph("brand", size=29))
+            self.wordmark = label("RGB Capture", "brand")
+            trademark.addWidget(self.wordmark)
+            self.brand.setToolTip(f"RGB Capture {APP_VERSION}")
+            self.tabs.setCornerWidget(self.brand, Qt.Corner.TopLeftCorner)
+            self.tag_source = source or TagSourceBar(ROOT_USER, reporter=self.reporter)
+        self._tab_icons()
+        self.tabs.setCornerWidget(self.tag_source)
+        self.tag_source.changed.connect(self._apply_tag_source)
+
+    def _make_status_bar(self):
+        bar = QStatusBar()
+        self.setStatusBar(bar)
+        if self.classic:
+            self._right_status = QLabel("")
+            self._right_status.setStyleSheet("color: #f29429; font-weight: 500;")
+            bar.addPermanentWidget(self._right_status)
+            bar.showMessage("准备就绪")
+            return
+        self._left_status = FittingLabel()
+        self._left_status.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        bar.addPermanentWidget(self._left_status, 1)
+        bar.messageChanged.connect(self._left_status.setText)
+        self._right_status = FittingLabel()
+        self._right_status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        bar.addPermanentWidget(self._right_status, 1)
+        bar.setSizeGripEnabled(False)
+
+    def set_appearance(self, name):
+        if name not in NAMES or name == self.appearance:
+            return False
+        reflow = self.classic != (name == "classic")
+        if reflow:
+            from .layout_switch import blocked, change_layout
+            reason = blocked(self)
+            if reason:
+                self.statusBar().showMessage(reason, 4500)
+                return False
+        app = QApplication.instance()
+        pages = (self.wheat_tab, self.grain_tab)
+        old = self.appearance
+        self.setUpdatesEnabled(False)
+        # 样式重绘会产生数万次同步 Qt 事件。期间不运行嵌套事件循环，暂时摘下
+        # 两页的空格过滤器，恢复后再将控制权交还给鼠标或键盘。
+        for page in pages:
+            app.removeEventFilter(page.auto)
+        try:
+            self.appearance = name
+            install(name)
+            if reflow:
+                change_layout(self)
+            else:
+                self._tab_icons()
+            self.appearance_menu.refresh()
+        except Exception:
+            log.exception("无法切换界面外观")
+            self.appearance = old
+            install(old)
+            self.appearance_menu.refresh()
+            self.statusBar().showMessage("切换未完成，请稍后再试", 5000)
+            return False
+        finally:
+            for page in pages:
+                app.installEventFilter(page.auto)
+            self.setUpdatesEnabled(True)
+        if self._preferences is not None:
+            self._preferences.setValue(PREFERENCE, name)
+            self._preferences.sync()
+            if self._preferences.status() != self._preferences.Status.NoError:
+                self.statusBar().showMessage("已切换，无法保存本机外观偏好", 5000)
+        return True
 
     def _apply_tag_source(self):
         source = self.tag_source
@@ -99,8 +205,17 @@ class MainWindow(QMainWindow):
     def _refresh_tag_lock(self):
         busy = any(tab.tag_locked()
                    for tab in (self.wheat_tab, self.grain_tab))
-        self.tag_source.setEnabled(not busy)
-        self.tag_source.setToolTip("请完成或重置当前采集后再切换挂牌库和拍摄人" if busy else "")
+        if self.classic:
+            self.tag_source.setEnabled(not busy)
+            self.tag_source.setToolTip("请完成或重置当前采集后再切换挂牌库和拍摄人" if busy else "")
+        else:
+            self.tag_source.set_locked(busy)
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        if hasattr(self, "tag_source") and self.brand:
+            self.brand.setVisible(self.width() >= 1320)
+            self.tag_source.set_compact(self.width() < 1320)
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
@@ -216,6 +331,11 @@ class MainWindow(QMainWindow):
 
     def set_right_status(self, msg: str) -> None:
         self._right_status.setText(msg)
+        if self.classic:
+            return
+        self._right_status.setMinimumWidth(
+            min(int(self.width() * 0.58), self._right_status.fontMetrics().horizontalAdvance(msg) + 22)
+        )
 
     def closeEvent(self, event):  # noqa: N802
         self._cancel_auto_connect()
@@ -258,5 +378,5 @@ class MainWindow(QMainWindow):
         else:
             self.set_right_status(
                 f"关闭前等待保存 {self.pipeline.pending_count} 张" +
-                ("；有保存失败，请在照片带重试" if self.pipeline.has_failures else "…")
+                ("；有保存失败，请在照片栏重试" if self.pipeline.has_failures else "…")
             )

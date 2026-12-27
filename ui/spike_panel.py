@@ -1,14 +1,4 @@
-"""采集工作流看板组件 — 总 Rep + 起点配置 + 开始/重置 + 进度网格。
-
-可配置 sides 支持两种形态:
-  - 麦穗:sides = (("front","正"), ("side","侧")) → 每个重复正/反两张,2 行网格
-  - 籽粒:sides = (("",""),)                      → 每个重复一张,无正反,1 行网格
-
-前缀直接复用 CaptureWidget 的"文件名前缀"输入(避免命名冗余)。
-绿/灰由磁盘状态决定(set_disk_checker 注入 checker)。
-
-颜色:灰 PENDING / 橙 CURRENT / 绿 PASSED & SKIPPED / 红 FAILED。
-"""
+"""麦穗与籽粒共用的顺序采集进度。所有状态来自 SpikeWorkflow。"""
 from __future__ import annotations
 
 from typing import Callable, Optional
@@ -16,25 +6,28 @@ from typing import Callable, Optional
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QComboBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-    QMessageBox, QPushButton, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
+    QMessageBox, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from core.spike_workflow import SpikeWorkflow, StepStatus
+from .repetitions import COLUMNS
 
+from .controls import button, label, set_symbol
+from .style import themed
+from .style import (
+    ACCENT, ACTIVE_TEXT, ERROR, ERROR_BG, MUTED, ON_PRIMARY, PRIMARY, PROGRESS, PROGRESS_BG,
+    SUCCESS, SUCCESS_BG, SURFACE,
+)
 
-# 5 态颜色(SKIPPED 与 PASSED 共色)
-_COLOR = {
-    StepStatus.PENDING: "#444",
-    StepStatus.CURRENT: "#f29429",
-    StepStatus.PASSED:  "#4caf50",
-    StepStatus.SKIPPED: "#4caf50",
-    StepStatus.FAILED:  "#ef5350",
-    StepStatus.SAVING: "#4296d2",
-    StepStatus.SAVE_FAILED: "#ef5350",
-}
-_BORDER = {
-    StepStatus.CURRENT: "#FFEB3B",  # 当前格亮色边框,一眼看到
-    StepStatus.FAILED:  "#FFEB3B",
+# 相机指向下一张，时钟表示待保存，对勾表示已保存或本地已有的照片。
+_APPEARANCE = {
+    StepStatus.PENDING: (SURFACE, MUTED, ""),
+    StepStatus.CURRENT: (PRIMARY, ON_PRIMARY, "camera"),
+    StepStatus.PASSED: (SUCCESS_BG, SUCCESS, "check"),
+    StepStatus.SKIPPED: (SUCCESS_BG, SUCCESS, "check"),
+    StepStatus.FAILED: (ERROR_BG, ERROR, "warn"),
+    StepStatus.SAVING: (PROGRESS_BG, PROGRESS, "clock"),
+    StepStatus.SAVE_FAILED: (ERROR_BG, ERROR, "warn"),
 }
 
 # 默认麦穗配置
@@ -43,29 +36,25 @@ WHEAT_SIDES = (("front", "正"), ("side", "侧"))
 GRAIN_SIDES = (("", ""),)
 
 
-class _CellButton(QPushButton):
-    """单格进度指示器。"""
+class _Position(QLabel):
+    """进度仅供查看，单张重拍从照片预览进入。"""
 
-    __slots__ = ("rep", "side")
-
-    def __init__(self, rep: int, side: str, parent=None) -> None:
+    def __init__(self, rep, side, parent):
         super().__init__(parent)
-        self.rep = rep
-        self.side = side
-        self.setFixedSize(24, 24)
-        self.setFlat(True)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.rep, self.side = rep, side
+        self._state = None
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(27)
 
-    def apply_status(self, status: StepStatus, tip: str) -> None:
-        bg = _COLOR[status]
-        border = _BORDER.get(status, "#222")
-        self.setStyleSheet(
-            f"QPushButton {{ background-color: {bg}; border: 1.5px solid {border};"
-            f" border-radius: 4px; }}"
-            f"QPushButton:hover {{ border: 2px solid #fff; }}"
-        )
+    def apply_status(self, status, tip):
+        if self._state != status:
+            self._state = status
+            background, foreground, symbol = _APPEARANCE[status]
+            themed(self, f"background:{background}; border-radius:5px;")
+            set_symbol(self, symbol, foreground, 18)
         self.setToolTip(tip)
+        self.setAccessibleName(tip.replace("\n", "，"))
 
 
 class SpikePanel(QGroupBox):
@@ -82,25 +71,27 @@ class SpikePanel(QGroupBox):
     workflow_completed = pyqtSignal()
     start_requested = pyqtSignal()
 
-    _MAX_REPS = 20
     _AUTO_RESET_DELAY_MS = 1500
 
     def __init__(self, title: str = "麦穗工作流",
                  sides: tuple = WHEAT_SIDES, default_reps: int = 5,
                  parent=None) -> None:
-        super().__init__(title, parent)
+        super().__init__(parent)
+        self._heading = title
+        self.setStyleSheet("QGroupBox { border:none; margin:0; padding:0; }")
         self.workflow = SpikeWorkflow()
         self._side_keys: tuple[str, ...] = tuple(k for k, _ in sides)
         self._side_zh: dict[str, str] = {k: zh for k, zh in sides}
         self._single_side: bool = len(sides) == 1
-        self._default_reps: int = default_reps
+        self.reps: int = default_reps
 
-        self._cells: list[_CellButton] = []
+        self._cells: list[_Position] = []
         self._disk_checker: Optional[Callable[[int, str], bool]] = None
         self._prefix_clearer: Optional[Callable[[], None]] = None
         self._precheck: Optional[Callable[[], tuple[bool, str]]] = None
         self._start_busy: bool = False
         self._capture_busy = False
+        self._shutter_ready = False
         self.automatic = False
         self.locked = False
         self._completion_announced = False
@@ -133,6 +124,10 @@ class SpikePanel(QGroupBox):
         self._start_busy = bool(busy)
         self._refresh()
 
+    @property
+    def auto_reset_pending(self) -> bool:
+        return self._reset_timer.isActive()
+
     def set_capture_busy(self, busy: bool) -> None:
         if self._capture_busy == busy:
             return
@@ -155,50 +150,46 @@ class SpikePanel(QGroupBox):
         return self._side_zh.get(side, side)
 
     def _step_desc(self, rep: int, side: str) -> str:
-        """'Rep3 · 正' / 籽粒 'Rep3'。"""
+        """'Rep3  正' / 籽粒 'Rep3'。"""
         zh = self._side_text(side)
-        return f"Rep{rep} · {zh}" if zh else f"Rep{rep}"
+        return f"Rep{rep}  {zh}" if zh else f"Rep{rep}"
 
     # ---------------- UI 构造 ----------------
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 12, 8, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(7)
+        header = QHBoxLayout()
+        header.addWidget(label("拍摄进度", "section"))
+        self.edit_reps = button(f"{self.reps} Rep", symbol="edit", role="link",
+                                color=ACCENT, size=15, tip="修改采样 Rep 数，范围 1 到 20")
+        self.edit_reps.setAccessibleName(f"修改 Rep 数，当前 {self.reps}")
+        self.edit_reps.setStyleSheet("padding:1px 5px;min-height:22px;")
+        header.addWidget(self.edit_reps)
+        self.count = label("", "activeCount")
+        self._has_saved = False
+        header.addStretch()
+        header.addWidget(self.count)
+        root.addLayout(header)
 
-        # 总 Rep + 起点(前缀复用 CaptureWidget 的"文件名前缀")
-        row2 = QHBoxLayout()
-        row2.addWidget(QLabel("采样 Rep："))
-        self.sp_total = QSpinBox()
-        self.sp_total.setRange(self._default_reps, self._default_reps)
-        self.sp_total.setValue(self._default_reps)
-        self.sp_total.setFixedWidth(56)
-        row2.addWidget(self.sp_total)
+        # 只有确认修改后才同步实际采样目标，起拍位置仍由续拍检查决定。
+        self.sp_total = QSpinBox(self)
+        self.sp_total.setRange(self.reps, self.reps)
+        self.sp_total.hide()
         self.sp_start_rep = QSpinBox(self)
         self.sp_start_rep.setRange(1, 1)
-        self.sp_start_rep.setValue(1)
-        self.sp_start_rep.setFixedWidth(56)
         self.sp_start_rep.hide()
-        # 多相位(麦穗)才有"正/侧"起点选择;籽粒隐藏
         self.cb_start_side: Optional[QComboBox] = None
         if not self._single_side:
             self.cb_start_side = QComboBox(self)
             for key, zh in self._side_zh.items():
                 self.cb_start_side.addItem(zh, key)
-            self.cb_start_side.setFixedWidth(56)
             self.cb_start_side.hide()
-        row2.addStretch(1)
-        root.addLayout(row2)
-
-        # 按钮
-        row3 = QHBoxLayout()
-        self.btn_start = QPushButton("开始")
-        self.btn_start.setMinimumHeight(28)
-        self.btn_reset = QPushButton("重置")
-        self.btn_reset.setMinimumHeight(28)
-        row3.addWidget(self.btn_start, stretch=1)
-        row3.addWidget(self.btn_reset, stretch=1)
-        root.addLayout(row3)
+        # 由 CaptureWidget 分别放在输入框和任务标题旁。
+        self.btn_start = button("开始", role="primary", tip="查询挂牌并定位到首个未拍位置")
+        self.btn_reset = button("重置", symbol="refresh", tip="结束当前行，已保存照片保留")
+        self.btn_reset.setAccessibleName("重置当前行")
 
         # 网格容器。
         # 关键:垂直用 Fixed 策略且**绝不**手动 setFixedHeight ——
@@ -210,22 +201,19 @@ class SpikePanel(QGroupBox):
         self._grid_host.setSizePolicy(QSizePolicy.Policy.Preferred,
                                      QSizePolicy.Policy.Fixed)
         self._grid_layout = QGridLayout(self._grid_host)
-        # 底部留 10px 余量(算进 sizeHint)→ 最后一行格子结构性地远离下方文字,
-        # 即便不同 DPI/字体下有几像素几何误差也不会触到 lbl_current。
-        self._grid_layout.setContentsMargins(0, 4, 0, 10)
-        self._grid_layout.setHorizontalSpacing(2)
-        self._grid_layout.setVerticalSpacing(2)
+        self._grid_layout.setContentsMargins(0, 2, 0, 2)
+        self._grid_layout.setHorizontalSpacing(5)
+        self._grid_layout.setVerticalSpacing(5)
         self._grid_host.setVisible(False)   # 未启动时隐藏,不占空间
         root.addWidget(self._grid_host)
 
         # 当前步状态
-        self.lbl_current = QLabel("尚未启动")
-        self.lbl_current.setStyleSheet("color: #aaa; font-size: 11px;")
+        self.lbl_current = label("")
         self.lbl_current.setWordWrap(True)
         root.addWidget(self.lbl_current)
 
         # 防覆盖提示行
-        self.lbl_collision = QLabel("")
+        self.lbl_collision = label("")
         self.lbl_collision.setWordWrap(True)
         self.lbl_collision.setStyleSheet("font-size: 12px; font-weight: 600;")
         self.lbl_collision.hide()
@@ -241,30 +229,30 @@ class SpikePanel(QGroupBox):
     # ---------------- 启动 / 重置 ----------------
 
     def positions(self):
-        return [(rep, side) for rep in range(1, self._default_reps + 1) for side in self._side_keys]
+        return [(rep, side) for rep in range(1, self.reps + 1) for side in self._side_keys]
 
     def start_with_prefix(self, prefix: str, *, checked=False, existing=None) -> bool:
         """使用已确定的品种前缀真正启动现有工作流。"""
         if not prefix or not prefix.strip():
-            QMessageBox.warning(self, self.title(),
+            QMessageBox.warning(self, self._heading,
                                 "请先扫码或输入挂牌号，确认田间行")
             return False
         if not checked and self._precheck is not None:
             ok, reason = self._precheck()
             if not ok:
-                QMessageBox.warning(self, self.title(), reason or "未就绪,已取消开始")
+                QMessageBox.warning(self, self._heading, reason or "未就绪,已取消开始")
                 return False
         start_side = self._side_keys[0]
         try:
             self.workflow.start(
                 prefix=prefix,
-                total=self._default_reps,
+                total=self.reps,
                 start_rep=1,
                 start_side=start_side,
                 sides=self._side_keys,
             )
         except Exception as e:
-            QMessageBox.critical(self, self.title(), f"启动失败: {e}")
+            QMessageBox.critical(self, self._heading, f"启动失败: {e}")
             return False
         # 扫盘:标绿已拍、CURRENT 跳到第一张未拍;判断是否整套已拍完整
         if existing is not None:
@@ -280,7 +268,7 @@ class SpikePanel(QGroupBox):
         done = sum(1 for s in self.workflow.steps() if s.status == StepStatus.SKIPPED)
         if done > 0 and cur is not None:
             self._show_collision(
-                f"✓ 检测到 {done} 张已拍,将从 {self._step_desc(cur.rep, cur.side)} 续拍。",
+                f"发现 {done} 张已拍照片，将从 {self._step_desc(cur.rep, cur.side)} 续拍。",
                 ok=True,
             )
         else:
@@ -293,9 +281,9 @@ class SpikePanel(QGroupBox):
             self.lbl_collision.hide()
             self.lbl_collision.setText("")
             return
-        color = "#4caf50" if ok else "#ef5350"
+        color = ACTIVE_TEXT if ok else ERROR
         self.lbl_collision.setText(text)
-        self.lbl_collision.setStyleSheet(
+        themed(self.lbl_collision,
             f"font-size: 12px; font-weight: 600; color: {color};"
         )
         self.lbl_collision.show()
@@ -367,35 +355,38 @@ class SpikePanel(QGroupBox):
 
         # 表头(R1, R2, ..., RN)。籽粒无行标签,角位也不留宽。
         col0 = 1 if not self._single_side else 0
+        # 每组最多五个 Rep，保留正侧面配对，避免大目标撑宽左右栏。
+        rows = len(self._side_keys) + 1
+        bands = (total + COLUMNS - 1) // COLUMNS
         if not self._single_side:
             lbl_corner = QLabel("")
-            lbl_corner.setFixedSize(24, 18)
+            lbl_corner.setFixedSize(34, 18)
             self._grid_layout.addWidget(lbl_corner, 0, 0)
         for c in range(total):
-            lbl = QLabel(f"R{c + 1}")
+            lbl = QLabel(f"Rep {c + 1}")
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl.setStyleSheet("color: #aaa; font-size: 10px;")
+            themed(lbl, f"color: {MUTED}; font-size: 12px;")
             lbl.setFixedHeight(18)
-            self._grid_layout.addWidget(lbl, 0, col0 + c)
+            self._grid_layout.addWidget(lbl, (c // COLUMNS) * rows, col0 + c % COLUMNS)
 
         # 行标签(麦穗:正/侧;籽粒:无)
         if not self._single_side:
-            for row, key in enumerate(self._side_keys, start=1):
-                lbl = QLabel(self._side_zh.get(key, key))
-                lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                lbl.setStyleSheet("color: #aaa; font-size: 11px;")
-                lbl.setFixedWidth(24)
-                self._grid_layout.addWidget(lbl, row, 0)
+            for group in range(bands):
+                for row, key in enumerate(self._side_keys, start=1):
+                    lbl = QLabel(self._side_zh.get(key, key) + "面")
+                    lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    themed(lbl, f"color: {MUTED}; font-size: 12px;")
+                    lbl.setFixedWidth(34)
+                    self._grid_layout.addWidget(lbl, group * rows + row, 0)
 
         # 单元格:与 workflow.steps() 顺序一致
         side_row = {key: i for i, key in enumerate(self._side_keys)}
         for step in self.workflow.steps():
             row = (side_row[step.side] + 1) if not self._single_side else 1
-            col = (step.rep - 1) + col0
-            btn = _CellButton(step.rep, step.side, parent=self._grid_host)
-            btn.clicked.connect(
-                lambda _checked=False, b=btn: self._on_cell_clicked(b)
-            )
+            group, offset = divmod(step.rep - 1, COLUMNS)
+            row += group * rows
+            col = offset + col0
+            btn = _Position(step.rep, step.side, parent=self._grid_host)
             self._grid_layout.addWidget(btn, row, col)
             self._cells.append(btn)
 
@@ -410,7 +401,7 @@ class SpikePanel(QGroupBox):
         self._grid_host.setVisible(True)
         self._grid_layout.activate()
         self._grid_host.updateGeometry()
-        # 同步强制所有祖先布局重排(SpikePanel → left_widget → 滚动区内容),
+        # 同步强制所有祖先布局重排(SpikePanel → 拍摄任务 → 滚动区),
         # 否则只 activate 自身布局时,外层几何仍是"未含网格"的旧值,
         # 内层在被压小的旧高度里排版 → lbl_current 落到格子上。
         self._relayout_ancestors()
@@ -427,11 +418,6 @@ class SpikePanel(QGroupBox):
                 lay.activate()
             w.updateGeometry()
             w = w.parentWidget()
-
-    def _on_cell_clicked(self, btn: _CellButton) -> None:
-        # 位置格只做进度展示。避免点击跳转绕过重拍选择或跳过缺失位置。
-        if self.workflow.is_complete():
-            self._show_collision("请在上方选择重拍位置。", ok=True)
 
     def set_automatic(self, enabled):
         if self.automatic != enabled:
@@ -469,38 +455,39 @@ class SpikePanel(QGroupBox):
         self.btn_start.setEnabled(configurable and not self.automatic)
         self.btn_reset.setEnabled((active or self.automatic) and not self._capture_busy)
 
-        if active and self._cells:
-            steps = self.workflow.steps()
-            for cell, step in zip(self._cells, steps):
-                cell.apply_status(step.status, self._tooltip_for(step))
+        self._refresh_positions()
 
-        cur = self.workflow.current_step()
-        if cur is None and not self.workflow.active:
-            self.lbl_current.setText("等待预览自动识别挂牌" if self.automatic else "请手输挂牌号并点开始")
-            self.lbl_current.setStyleSheet("color: #aaa; font-size: 11px;")
-        elif self.workflow.is_complete():
-            self.lbl_current.setText(
-                f"✓ 完成({self.workflow.prefix},共 {self.workflow.total} Rep)"
-                + (" · 可选择重拍" if self.automatic or not self._reset_timer.isActive() else " · 即将重置")
-            )
-            self.lbl_current.setStyleSheet(
-                "color: #4caf50; font-size: 12px; font-weight: 600;"
-            )
-        elif cur is not None:
-            fname = self.workflow.filename_for_current("png")
-            self.lbl_current.setText(
-                f"当前: {self._step_desc(cur.rep, cur.side)}  →  {fname}"
-            )
-            color = "#f29429" if cur.status == StepStatus.CURRENT else "#ef5350"
-            self.lbl_current.setStyleSheet(
-                f"color: {color}; font-size: 12px; font-weight: 600;"
-            )
+        total = len(self.positions())
+        saved = self.workflow.saved_count
+        self.count.setText(f"已保存  {saved} / {total}")
+        if bool(saved) != self._has_saved:
+            self._has_saved = bool(saved)
+            themed(self.count, f"color: {SUCCESS};" if saved else "")
+        if not active:
+            self.lbl_current.setText(f"每行 {self.reps} 次，每次拍 1 张。" if self._single_side
+                                     else f"每行 {self.reps} 穗，每穗先拍正面，再拍侧面。")
+        elif self.workflow.single_retake:
+            self.lbl_current.setText("")
+        elif self.workflow.retaking:
+            self.lbl_current.setText("仅替换已勾选的位置，不增加完成数。")
         else:
-            # active 但既未完成又无当前格(异常态)— 明确提示,不停留在旧文案
-            self.lbl_current.setText("照片已拍完，正在后台保存…")
-            self.lbl_current.setStyleSheet(
-                "color: #ef5350; font-size: 12px; font-weight: 600;"
-            )
+            self.lbl_current.setText("")
+        self.lbl_current.setVisible(bool(self.lbl_current.text()))
+
+    def set_shutter_ready(self, ready: bool) -> None:
+        if self._shutter_ready != ready:
+            self._shutter_ready = ready
+            self._refresh_positions()
+
+    def _refresh_positions(self):
+        # 暂停、换料核对或磁盘错误时不能指示操作员拍摄下一个位置。
+        if not self.workflow.active or not self._cells:
+            return
+        for cell, step in zip(self._cells, self.workflow.steps()):
+            if step.status == StepStatus.CURRENT and not self._shutter_ready:
+                cell.apply_status(StepStatus.PENDING, self._step_desc(step.rep, step.side) + "  等待就绪")
+            else:
+                cell.apply_status(step.status, self._tooltip_for(step))
 
     def _tooltip_for(self, step) -> str:
         head = self._step_desc(step.rep, step.side)
@@ -510,14 +497,14 @@ class SpikePanel(QGroupBox):
             return f"{head}\n当前要拍"
         if step.status == StepStatus.PASSED:
             sc = f"BRISQUE={step.score:.2f}" if step.score is not None else "已拍"
-            return f"{head}\n✓ 合格 ({sc})"
+            return f"{head}\n合格 ({sc})"
         if step.status == StepStatus.SKIPPED:
             return f"{head}\n已存在(未本次拍)"
         if step.status == StepStatus.FAILED:
             sc = f"BRISQUE={step.score:.2f}" if step.score is not None else ""
-            return f"{head}\n✗ 不合格 {sc} — 需重拍"
+            return f"{head}\n不合格 {sc} — 需重拍"
         if step.status == StepStatus.SAVING:
             return f"{head}\n质量通过，等待保存完成"
         if step.status == StepStatus.SAVE_FAILED:
-            return f"{head}\n保存失败，请在底部照片带重试"
+            return f"{head}\n保存失败，请在照片列表中重试"
         return head

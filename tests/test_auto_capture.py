@@ -83,6 +83,8 @@ class ContinuousCapture(unittest.TestCase):
             t._stream = None
             t.shutdown()
             t.close()
+            t.deleteLater()
+            self.app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         self.service.close()
         self.app.processEvents()
         self.tmp.cleanup()
@@ -177,7 +179,7 @@ class ContinuousCapture(unittest.TestCase):
         self.assertTrue(pump(lambda: t.auto._operation == "switch"))
         self.assertIn("是否提前结束 A 并切换到 B", t.banner.title.text())
         self.assertIn("1/10", t.banner.detail.text())
-        self.assertIn("R1·侧", t.banner.detail.text())
+        self.assertIn("Rep1 侧面", t.banner.detail.text())
         self.assertIn("第 002 行", t.banner.detail.text())
         t.banner.cancel.click()
         self.see("P2", state="error", times=6)

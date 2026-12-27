@@ -9,10 +9,13 @@ from PyQt6.QtCore import QObject, QEvent, Qt, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QAbstractSpinBox, QLineEdit
 
 from core.capture_storage import prepare_row_storage, StorageError
-from core.field_tag_lookup import FieldTagError
 from core.retake_storage import Original
-from .capture_status import RetakeDialog, identity, position
+from .capture_status import RetakeDialog, identity, pending_positions
+from .controls import InfoButton
+from .classic import layout as classic_view
+from .classic.capture_status import RetakeDialog as ClassicRetakeDialog
 from .preview_qr import PreviewScanner
+from .photo_actions import retake_problem
 
 
 class AutoCapture(QObject):
@@ -21,9 +24,6 @@ class AutoCapture(QObject):
     def __init__(self, tab):
         super().__init__(tab)
         self.tab = tab
-        self.panel = tab.spike_panel
-        self.wf = self.panel.workflow
-        self.bar = tab.banner
         self.scanner = PreviewScanner(self)
         self.scanner.observed.connect(self._observed)
         self._disk = ThreadPoolExecutor(1, thread_name_prefix="qr-storage")
@@ -31,8 +31,12 @@ class AutoCapture(QObject):
         self._inspection = None
         self._ticket = 0
         self._operation = ""
+        self._cancel_single = False
         self._pressed = None
         self._dialog = None
+        self.last_manual = None
+        self.reopening = None
+        self._before_single_locked = False
         self._cancel = threading.Event()
         self.originals = {}
         self.info = None
@@ -42,10 +46,17 @@ class AutoCapture(QObject):
         self._rejected = None
         self._last_frame = self._last_read = 0.0
         self._saw_tag = False
+        self.bind_view()
+        QApplication.instance().installEventFilter(self)
+
+    def bind_view(self):
+        self._pressed = None
+        self.panel = self.tab.spike_panel
+        self.wf = self.panel.workflow
+        self.bar = self.tab.banner
         self.bar.action.pressed.connect(self._press)
         self.bar.action.clicked.connect(self._act)
         self.bar.cancel.clicked.connect(self._keep)
-        QApplication.instance().installEventFilter(self)
 
     @property
     def enabled(self):
@@ -57,6 +68,9 @@ class AutoCapture(QObject):
                 or event.key() != Qt.Key.Key_Space or not self.tab.isVisible()):
             return False
         app = QApplication
+        if (isinstance(target, InfoButton) or target is self.panel.edit_reps
+                or target is self.bar.cancel) and target.hasFocus():
+            return False
         if app.activeModalWidget() is not None:
             # isAncestorOf 不跨越独立对话框窗口，顺着 parentWidget 查所属主窗口。
             owner = app.activeModalWidget()
@@ -67,7 +81,7 @@ class AutoCapture(QObject):
         elif (app.activeWindow() is not self.tab.window() or app.activePopupWidget() is not None
               or event.modifiers() != Qt.KeyboardModifier.NoModifier):
             return False
-        elif isinstance(app.focusWidget(), (QLineEdit, QAbstractSpinBox)):
+        elif isinstance(app.focusWidget(), (QLineEdit, QAbstractSpinBox, InfoButton)):
             return False
         elif event.type() == QEvent.Type.KeyPress and not event.isAutoRepeat():
             if self.tab.btn_snap.isEnabled() and self.allowed():
@@ -93,7 +107,7 @@ class AutoCapture(QObject):
             self._inspection.cancel()
             self._inspection = None
 
-    def invalidate(self, *, release=False, reason=""):
+    def invalidate(self, *, release=False, reason="", keep_row=False):
         """不影响已进入保存队列的成果。锁定中的 A 必须重新识别和查询后才能继续。"""
         self._cancel.set()
         self._cancel = threading.Event()
@@ -109,7 +123,7 @@ class AutoCapture(QObject):
         self.error, self.scan_error = "", reason
         if self._dialog:
             self._dialog.reject()
-        if release or (self.enabled and not self.panel.locked and not self.tab._pending()):
+        if release or (self.enabled and not keep_row and not self.panel.locked and not self.tab._pending()):
             self.release()
         self.render()
 
@@ -202,13 +216,7 @@ class AutoCapture(QObject):
             try:
                 storage = prepare_row_storage(root, info=info, mode=mode,
                                               extension=extension, reserve=False)
-                for rep, side in positions:
-                    suffix = "_" + side if side else ""
-                    file = storage.folder / f"{storage.prefix}_Rep{rep}{suffix}.{storage.extension}"
-                    if file.is_symlink():
-                        raise StorageError("发现同名符号链接，请核对目录后重试")
-                    if file.is_file():
-                        existing.add((rep, side))
+                existing = storage.existing(positions)
             except (OSError, ValueError) as exc:
                 problem = str(exc)
             except Exception:
@@ -290,7 +298,9 @@ class AutoCapture(QObject):
                 self.panel.locked = False
                 self.tab._update_prefix_source_controls()
         if event.state == "saved":
-            self.originals.pop((event.metadata.rep, event.metadata.side or ""), None)
+            replaced = self.originals.pop((event.metadata.rep, event.metadata.side or ""), None)
+            if replaced and not self.wf.retaking:
+                self.panel._show_collision("", ok=True)
             if self.wf.is_complete() and not self.tab._pending():
                 self.panel.locked = False
                 self.tab._update_prefix_source_controls()
@@ -357,10 +367,99 @@ class AutoCapture(QObject):
         tab.view.setFocus()
 
     def _keep(self):
+        if self.wf.single_retake and self._cancel_single:
+            if not self.tab._pending() and not self.tab._snap_in_flight:
+                self.wf.cancel_single_retake()
+                self.originals.clear()
+                self.panel.locked = self._before_single_locked
+                self.panel._completion_announced = self.wf.is_complete()
+                self.tab.gallery.mark_complete(self.wf.is_complete())
+                self.panel._show_collision("", ok=True)
+                self.panel.request_refresh()
+                self.tab._update_prefix_source_controls()
+                self.tab._refresh_capture_capacity()
+                self.tab.gallery.locate_current()
+                self.tab.view.setFocus()
+            return
         if self._conflict():
             self.declined = self.info.code
             self.render()
         self.tab.view.setFocus()
+
+    def retake_problem(self, key, path):
+        t = self.tab
+        if self.wf.retaking:
+            return "请先完成当前重拍，或回到拍摄页取消单张重拍"
+        if self.wf.active:
+            if self.enabled and not self.matched():
+                return "请将本行挂牌放回取景区，等待识别"
+            return retake_problem(t, key, path, t._qr_info, t._row_storage)
+        if self.enabled or not self.last_manual:
+            return "请先核对照片所属的挂牌"
+        info, storage = self.last_manual
+        if t.le_prefix.text().strip() not in ("", info.code):
+            return "请先核对正在输入的挂牌"
+        return retake_problem(t, key, path, info, storage)
+
+    def reopen_manual(self, key, original):
+        info, _ = self.last_manual
+        self.reopening = (self.tab._qr_request_id + 1, info, key, original)
+        self.tab.le_prefix.setText(info.code)
+        self.tab._on_workflow_start_requested()
+
+    def select_single(self, key, original):
+        t = self.tab
+        if (not self.wf.active or t._pending() or t._snap_in_flight or t.pipeline.has_failures
+                or t._closing or t._shutting_down):
+            raise ValueError("请先确认本行并等待保存完成")
+        reason = self.retake_problem(key, original.path)
+        if reason:
+            raise ValueError(reason)
+        if original != Original.inspect(original.path):
+            raise ValueError("照片已变化，请重新打开预览")
+        self.wf.select_single_retake(*key)
+        self.originals = {key: original}
+        self._before_single_locked = self.panel.locked
+        self.panel._reset_timer.stop()
+        self.panel._completion_announced = False
+        self.panel.locked = True
+        self.panel._show_collision("", ok=True)
+        self.panel.request_refresh()
+        t.gallery.mark_complete(False)
+        t._update_prefix_source_controls()
+        t._refresh_capture_capacity()
+        t.gallery.locate_current()
+
+    def present_single(self):
+        if not self.wf.single_retake or self.tab._pending() or self.tab._snap_in_flight:
+            return False
+        step = self.wf.current_step()
+        if step is None:
+            return False
+        detail = self.tab._position_prompt(self.wf)
+        title = "新照片保存成功后替换原图"
+        if self.tab.classic:
+            title, detail = detail, title
+        self._show("locked", title, detail, "single", position_text=True)
+        return True
+
+    def unfinished(self):
+        """区分原来缺的照片和已保存、正等着重拍的照片。"""
+        wf = self.wf
+        missing = wf.missing()
+        selected = [s for s in wf.steps() if s.selected_retake]
+        parts = []
+        for action, steps in (("待重拍", selected), ("缺少", missing)):
+            if not steps:
+                continue
+            detail = pending_positions(steps)
+            if self.tab.classic:
+                if wf.total <= 5:
+                    detail = "、".join(s.label for s in steps)
+                elif len(detail) > 45:
+                    detail = f"{len(steps)} 张"
+            parts.append(f"{action} {detail}")
+        return "，".join(parts)
 
     def _retake(self):
         tab = self.tab
@@ -368,7 +467,8 @@ class AutoCapture(QObject):
             return
         session = self.wf.session_id
         self.panel._reset_timer.stop()
-        dialog = self._dialog = RetakeDialog(tab, tab._qr_info, self.wf.steps())
+        dialog_type = ClassicRetakeDialog if tab.classic else RetakeDialog
+        dialog = self._dialog = dialog_type(tab, tab._qr_info, self.wf.steps())
         try:
             if not dialog.exec() or not dialog.positions():
                 return
@@ -377,10 +477,8 @@ class AutoCapture(QObject):
                 return
             selected = dialog.positions()
             originals = {}
-            for rep, side in selected:
-                suffix = "_" + side if side else ""
-                path = tab._save_dir / f"{self.wf.prefix}_Rep{rep}{suffix}.{tab._row_storage.extension}"
-                originals[rep, side] = Original.inspect(path)
+            for key in selected:
+                originals[key] = Original.inspect(tab._row_storage.photo_path(*key))
             self.panel.select_retakes(selected)
             tab.gallery.mark_complete(False)
             self.originals = originals
@@ -393,14 +491,25 @@ class AutoCapture(QObject):
             dialog.deleteLater()
             tab._refresh_capture_capacity()
 
-    def _show(self, kind, title, detail, operation="", action="", cancel=""):
+    def _show(self, kind, title, detail, operation="", action="", cancel="", *, position_text=False):
+        self._cancel_single = (self.wf.single_retake and not cancel and not self.tab._pending()
+                               and not self.tab._snap_in_flight and not self.tab.pipeline.has_failures)
+        if self._cancel_single:
+            cancel = "取消重拍"
         self._operation = operation
+        if self.tab.classic:
+            if self.enabled and self.tab.isVisible() and self.bar.kind != kind:
+                message = {"error": "已暂停抓拍，请按上方提示处理", "complete": "本行已保存"}.get(kind, "")
+                self.tab._status(message, side=True)
+            self.bar.present(kind, title, detail, action, cancel)
+            return
         if self.enabled and self.tab.isVisible() and self.bar.kind != kind:
-            message = {"error": "已暂停抓拍，请按上方提示处理", "complete": "本行已保存"}.get(kind, "")
-            self.tab._status(message, side=True)
-        self.bar.present(kind, title, detail, action, cancel)
+            self.tab._status("", side=True)
+        self.bar.present(kind, title, detail, action, cancel, position_text=position_text)
 
     def render(self):
+        if self.tab.classic:
+            return classic_view.render(self)
         tab, wf = self.tab, self.wf
         if tab._shutting_down:
             return
@@ -408,52 +517,54 @@ class AutoCapture(QObject):
             self.bar.hide()
             return
         if tab.pipeline.has_failures:
-            self._show("error", "保存失败 · 已暂停抓拍", "请在失败照片所在页的照片带重试保存，成功后再换料。")
+            self._show("error", "保存失败，已暂停抓拍", tab._save_failure_detail())
             return
         if self.enabled:
             if not tab._brisque_ok:
                 self._show("error", "质量评分不可用", "请检查评分模型，完整解压软件后重新打开。")
                 return
             if tab._snap_in_flight:
-                self._show("locked", "拍摄中 · 正在核对快门画面", "请保持位置，等待核对挂牌和质量。")
+                self._show("locked", "正在核对画面", "请保持位置，等待核对挂牌和质量。")
                 return
             if self.error:
-                self._show("error", "无法采集 · 请核对挂牌与设置", self.error, "retry", "重新核验")
+                self._show("error", "请核对挂牌与设置", self.error, "retry", "重新核验")
                 return
             if not self._last_frame:
                 if self.scan_error:
                     self._show("error", "暂停抓拍", self.scan_error)
                 else:
-                    self._show("waiting", "等待识别", "请开启连续采集，将一张挂牌放入画面。识别后按空格抓拍。")
+                    self._show("waiting", "等待识别", "开启连续采集，只放一张挂牌。就绪后按空格抓拍。")
                 return
             if self.scan_error:
                 if not self._saw_tag and not self.panel.locked and "未找到" in self.scan_error:
                     self._show("waiting", "等待识别", "将一张清晰、完整的挂牌置于画面内。")
                 else:
                     locked = f"已锁定 {identity(tab._qr_info)}。 " if self.panel.locked and tab._qr_info else ""
-                    self._show("error", "暂停抓拍 · 请核对画面", locked + self.scan_error)
+                    self._show("error", "暂停抓拍，请核对画面", locked + self.scan_error)
                 return
             code = self.scanner.stable
             if self.expected and code and code != self.expected:
                 self._show("error", "切换后挂牌不符", f"请放回 {self.expected}，当前检测到 {code}。", "retry", "重新识别")
                 return
             if not code or not self.info or self.info.code != code or tab._qr_request_pending:
-                self._show("reading", "正在识别" + (f" · {code}" if code else ""),
+                self._show("reading", "正在识别" + (f" {code}" if code else ""),
                            "正在核验田间行，请稍候。" if code else "保持挂牌稳定，等就绪后再按空格。")
                 return
             if self._conflict():
                 a, b = tab._qr_info, self.info
                 if tab._pending():
-                    self._show("locked", "拍摄中 · 正在保存上一份", f"{identity(a)} 保存后再核对 {identity(b)}。")
+                    self._show("locked", "正在保存上一份", f"{identity(a)} 保存后再核对 {identity(b)}。")
                 elif self.declined == b.code:
                     self._show("error", f"已保留 {identity(a)}", f"当前为 {identity(b)}。请放回原挂牌，或重新确认切换。",
                                "review", "重新确认切换")
                 else:
-                    missing = "、".join(s.label for s in wf.missing() or [s for s in wf.steps() if s.selected_retake])
-                    label = "待重拍" if wf.retaking else "缺少"
-                    self._show("error", f"是否提前结束 {a.accession_no} 并切换到 {b.accession_no}？",
-                               f"{identity(a)}  已保存 {wf.saved_count}/{len(wf.steps())}  ·  {label} {missing}\n"
-                               f"新挂牌  {identity(b)}  ·  已保存的照片会保留，可稍后续拍。",
+                    question = f"是否提前结束 {a.accession_no} 并切换到 {b.accession_no}？"
+                    if len(question) > 17:
+                        question = "是否提前切换材料？"
+                    self._show("error", question,
+                               f"当前  {identity(a)}\n换为  {identity(b)}\n"
+                               f"已保存 {wf.saved_count}/{len(wf.steps())}，{self.unfinished()}\n"
+                               "已保存的照片会保留，可稍后续拍。",
                                "switch", "提前结束并切换", "保留当前材料")
                 return
             if not (tab._save_root or tab._save_dir):
@@ -465,22 +576,27 @@ class AutoCapture(QObject):
         if not tab._qr_info:
             self.bar.hide()
             return
-        who = identity(tab._qr_info)
+        if self.present_single():
+            return
+        row = f"第 {tab._qr_info.row_no} 行"
         progress = f"已保存 {wf.saved_count}/{len(wf.steps())}"
         if wf.is_complete() and not tab._pending():
-            hint = "请换下一份材料" if self.enabled else "请重置后输入下一张挂牌号"
-            self._show("complete", f"完成 · {who} · {progress}", f"{hint}。是否覆盖重拍？未选择时保留全部原图。",
+            if self.enabled:
+                hint = "请换下一份材料。"
+            elif self.panel.auto_reset_pending:
+                hint = "1.5 秒后自动重置。重置后可重新输入原挂牌号重拍。"
+            else:
+                hint = "换料请点「重置」，也可选择位置重拍。"
+            self._show("complete", f"本行完成  {wf.saved_count}/{len(wf.steps())}", hint,
                        "retake", "选择重拍位置")
         elif wf.current_step() is None or not tab.pipeline.can_accept(tab._estimated_capture_bytes()):
-            self._show("locked", "拍摄中 · 后台保存中", f"{who} · {progress}，请稍候。")
+            self._show("locked", "正在保存", f"{progress}，请稍候。")
         else:
-            step = position(wf.current_step())
+            detail = tab._position_prompt(wf)
             if self.panel.locked:
-                next_label = "重拍" if wf.retaking else "下一张"
-                self._show("locked", f"拍摄中 · {next_label} {step} · 已锁定 {who}",
-                           f"{progress}    ·    按空格或点抓拍")
+                self._show("locked", f"已锁定{row}", detail, position_text=True)
             else:
-                self._show("ready", f"就绪 · {who}", f"{progress}    下一张 {step}    ·    按空格或点抓拍")
+                self._show("ready", f"{row}已就绪", detail, position_text=True)
 
     def shutdown(self):
         QApplication.instance().removeEventFilter(self)

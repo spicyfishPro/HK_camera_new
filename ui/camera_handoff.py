@@ -70,7 +70,7 @@ class CameraHandoff(QObject):
             if self.resume:
                 target.start_streaming()
             page = "麦穗" if target is self.window.wheat_tab else "籽粒"
-            self.window.set_right_status(f"相机已切换到{page}采集" + (" · 连续采集" if self.resume else ""))
+            self.window.set_right_status(f"相机已切换到{page}采集" + ("，连续采集" if self.resume else ""))
         except Exception as exc:
             log.exception("相机移交失败")
             self.window.set_right_status(f"相机切换未完成，请检查设备并刷新。{exc}")
