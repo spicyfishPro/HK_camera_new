@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from contextlib import ExitStack
 
 import cv2
 import numpy as np
@@ -18,6 +19,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from core.acquisition_metadata import FrameSnapshot
 from core.camera import HikCamera
+from core.capture_power import request_capture_power
 from core.correction import FlatFieldCorrection
 
 log = logging.getLogger(__name__)
@@ -38,6 +40,7 @@ class StreamWorker(QThread):
 
     frame_ready = pyqtSignal(np.ndarray)
     error = pyqtSignal(str)
+    power_warning = pyqtSignal(str)
 
     def __init__(self, camera: HikCamera,
                  correction: FlatFieldCorrection | None = None,
@@ -47,6 +50,8 @@ class StreamWorker(QThread):
         self._correction = correction
         self._stop = False
         self._state = threading.Condition()
+        self._power = ExitStack()
+        self._grabbing = False
         self._pause_requested = False
         self._paused = False
         self._lock = threading.Lock()
@@ -96,6 +101,9 @@ class StreamWorker(QThread):
         with self._state:
             self._stop = True
             self._pause_requested = False
+            self._paused = False
+            # UI 可先于 SDK 返回请求停止。与申请共用锁，重复关闭不会重复撤销。
+            self._power.close()
             self._state.notify_all()
         self._display_slot_available.set()
 
@@ -156,20 +164,38 @@ class StreamWorker(QThread):
                 return
             self._paused = False
             self._state.notify_all()
-        consecutive_fail = 0
-        grabbing = False
         try:
             configure = getattr(self._cam, "set_latest_frame_strategy", None)
             self._latest_strategy = bool(configure and configure())
             self._cam.start_grabbing()
-            grabbing = True
         except Exception as e:
             self.error.emit(f"开始取流失败: {e}")
-            with self._state:
-                self._stop = True
-                self._state.notify_all()
+            self.stop()
             return
 
+        self._grabbing = True
+        try:
+            with self._state:
+                if self._stop:
+                    return
+                power_ok = request_capture_power(self._power)
+            if not power_ok:
+                self.power_warning.emit("Windows 未能完整启用防睡眠和屏幕常亮，连续采集仍在运行")
+            self._stream_frames()
+        except Exception as e:
+            self.error.emit(f"取流异常: {e}")
+        finally:
+            self.stop()
+            if self._grabbing:
+                try:
+                    self._cam.stop_grabbing()
+                except Exception as e:
+                    log.warning("StopGrabbing 异常: %s", e)
+                self._grabbing = False
+
+    def _stream_frames(self) -> None:
+        # 抓拍、写盘或 SDK 短暂停流都属于同一次连续采集，无需反复申请电源。
+        consecutive_fail = 0
         last_read = 0.0
         while True:
             with self._state:
@@ -180,9 +206,9 @@ class StreamWorker(QThread):
 
             if pause_requested:
                 try:
-                    if grabbing:
+                    if self._grabbing:
                         self._cam.stop_grabbing()
-                        grabbing = False
+                        self._grabbing = False
                 except Exception as e:
                     self.error.emit(f"暂停取流失败: {e}")
                     break
@@ -200,7 +226,7 @@ class StreamWorker(QThread):
                     break
                 try:
                     self._cam.start_grabbing()
-                    grabbing = True
+                    self._grabbing = True
                 except Exception as e:
                     self.error.emit(f"恢复取流失败: {e}")
                     break
@@ -293,16 +319,6 @@ class StreamWorker(QThread):
                 break
             finally:
                 self._cam.free_frame(raw_frame)
-
-        if grabbing:
-            try:
-                self._cam.stop_grabbing()
-            except Exception as e:
-                log.warning("StopGrabbing 异常: %s", e)
-        with self._state:
-            self._paused = False
-            self._stop = True
-            self._state.notify_all()
 
     @staticmethod
     def _downscale_for_display(bgr: np.ndarray) -> np.ndarray:

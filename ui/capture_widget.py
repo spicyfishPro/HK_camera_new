@@ -646,7 +646,7 @@ class CaptureWidget(QWidget):
         bar.addWidget(self.live_mark)
         bar.addWidget(self.live_status)
         bar.addStretch(1)
-        self.btn_stream = button("连续采集", tip="开始或停止实时预览，停止后将暂停自动识别")
+        self.btn_stream = button("连续采集")
         self.btn_single = button("单次采集", role="secondary", tip="获取一帧画面用于预览，不保存照片")
         self.zoom_percent = label("—", "file")
         self.zoom_percent.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1178,6 +1178,10 @@ class CaptureWidget(QWidget):
         self.btn_connect.clicked.connect(self.connect_device)
         self.btn_disconnect.clicked.connect(self.disconnect_device)
 
+        self.btn_stream.setToolTip(
+            "连续采集时保持电脑唤醒，防止屏幕因空闲变暗或关闭。\n"
+            "停止采集后恢复正常节能，并暂停自动识别。"
+        )
         self.btn_stream.clicked.connect(self.toggle_streaming)
         self.btn_single.clicked.connect(self.single_capture)
         self.btn_snap.clicked.connect(self.snap)
@@ -1525,6 +1529,7 @@ class CaptureWidget(QWidget):
         self._stream = StreamWorker(self.camera, correction=self.correction, parent=self)
         self._stream.frame_ready.connect(self._on_frame)
         self._stream.error.connect(self._on_stream_error)
+        self._stream.power_warning.connect(self._on_power_warning)
         self._stream.finished.connect(self._on_stream_finished)
         self._stream.start()
         self.btn_stream.setText("停止采集")
@@ -1545,6 +1550,7 @@ class CaptureWidget(QWidget):
         try:
             s.frame_ready.disconnect(self._on_frame)
             s.error.disconnect(self._on_stream_error)
+            s.power_warning.disconnect(self._on_power_warning)
             s.finished.disconnect(self._on_stream_finished)
         except (TypeError, RuntimeError):
             pass
@@ -1574,6 +1580,10 @@ class CaptureWidget(QWidget):
         self._latest_preview_bgr = bgr
         self.view.set_bgr(bgr)
         self.auto.offer(bgr, time.perf_counter() if stamp is None else stamp)
+
+    def _on_power_warning(self, msg: str) -> None:
+        if self._stream is not None and self.sender() is self._stream:
+            self._status(msg)
 
     def _on_stream_error(self, msg: str) -> None:
         if self.sender() is not None and self.sender() is not self._stream:

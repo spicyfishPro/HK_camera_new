@@ -183,8 +183,112 @@ class StreamWorkerControlTests(unittest.TestCase):
         worker.stop()
 
 
-if __name__ == "__main__":
-    unittest.main()
+class StreamPowerTests(unittest.TestCase):
+    def setUp(self):
+        self.camera = _FakeCamera()
+        self.worker = StreamWorker(self.camera)
+        self.events = []
+
+        def acquire(cleanup):
+            self.events.append("acquire")
+            cleanup.callback(self.events.append, "release")
+            return True
+
+        self.enterContext(patch.object(stream_worker_module, "request_capture_power", acquire))
+        self.thread = threading.Thread(target=self.worker.run, daemon=True)
+        self.addCleanup(self._finish)
+
+    def _finish(self):
+        self.worker.stop()
+        if self.thread.ident is not None:
+            self.thread.join(2)
+            self.assertFalse(self.thread.is_alive())
+
+    def test_session_keeps_one_request_across_saving_pause_and_resume(self):
+        self.thread.start()
+        self.assertTrue(_wait_for(lambda: self.worker.latest_frame is not None))
+        self.worker.set_saving(True)
+        self.worker.fresh_snapshot("photo")
+        self.worker.set_saving(False)
+        self.assertTrue(self.worker.request_pause())
+        self.assertTrue(self.worker.wait_until_paused())
+        self.assertEqual(self.events, ["acquire"])
+        self.worker.resume()
+        self.assertTrue(_wait_for(lambda: self.camera.calls.count("start") == 2))
+        self.assertEqual(self.events, ["acquire"])
+        self._finish()
+        self.worker.stop()
+        self.assertEqual(self.events, ["acquire", "release"])
+
+    def test_cancel_during_camera_start_never_acquires(self):
+        entered, release = threading.Event(), threading.Event()
+        start = self.camera.start_grabbing
+
+        def slow_start():
+            entered.set()
+            release.wait(3)
+            start()
+
+        self.camera.start_grabbing = slow_start
+        self.thread.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.worker.stop()
+        finally:
+            release.set()
+        self._finish()
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.camera.calls, ["start", "stop"])
+
+    def test_stop_releases_before_blocked_camera_read_returns(self):
+        reading, release = threading.Event(), threading.Event()
+
+        def read(timeout_ms):
+            reading.set()
+            release.wait(3)
+
+        self.camera.grab_frame_bgr = read
+        self.thread.start()
+        try:
+            self.assertTrue(reading.wait(1))
+            self.worker.stop()
+            self.assertTrue(self.thread.is_alive())
+            self.assertEqual(self.events, ["acquire", "release"])
+        finally:
+            release.set()
+        self._finish()
+        self.assertEqual(self.events, ["acquire", "release"])
+
+    def test_failed_camera_start_never_acquires(self):
+        with patch.object(self.camera, "start_grabbing", side_effect=OSError("offline")):
+            self.worker.run()
+        self.assertTrue(self.worker.error.emissions)
+        self.assertEqual(self.events, [])
+
+    def test_timeout_and_exception_paths_release_without_ui_stop(self):
+        for operation, result in (("grab_frame_bgr", None), ("grab_frame_bgr", OSError("offline")),
+                                  ("copy_frame_metadata", ValueError("invalid frame")),
+                                  ("free_frame", OSError("invalid buffer"))):
+            with self.subTest(operation=operation, result=result):
+                self.events.clear()
+                worker = StreamWorker(self.camera)
+                with patch.object(self.camera, operation, return_value=None, side_effect=result):
+                    worker.run()
+                self.assertTrue(worker.error.emissions)
+                self.assertFalse(self.camera.grabbing)
+                self.assertEqual(self.events, ["acquire", "release"])
+
+    def test_failed_resume_releases_request(self):
+        self.thread.start()
+        self.assertTrue(_wait_for(lambda: self.worker.latest_frame is not None))
+        self.assertTrue(self.worker.request_pause())
+        self.assertTrue(self.worker.wait_until_paused())
+        with patch.object(self.camera, "start_grabbing", side_effect=OSError("offline")):
+            self.worker.resume()
+            self.thread.join(2)
+        self.assertFalse(self.thread.is_alive())
+        self.assertEqual(self.events, ["acquire", "release"])
+        self.assertIn("恢复取流失败", self.worker.error.emissions[0][0])
 
 
 class FreshSnapshotTests(unittest.TestCase):
@@ -276,3 +380,7 @@ class FreshSnapshotTests(unittest.TestCase):
             self.assertEqual(worker._fresh_errors,{})
         finally:
             worker.stop();thread.join(1)
+
+
+if __name__ == "__main__":
+    unittest.main()

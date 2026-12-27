@@ -1,6 +1,9 @@
 """在真正的 Qt 取流线程里模拟同一台相机跨页移动。"""
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -106,6 +109,55 @@ class CameraHandoffTests(unittest.TestCase):
         self.assertEqual(self.a.cb_format.currentText(), "TIFF")
         self.cam.set_float.assert_not_called()
         self.cam.disconnect.assert_not_called()
+
+    def test_power_requests_follow_automatic_start_handoff_and_close(self):
+        events = []
+
+        def acquire(cleanup):
+            events.append("on")
+            cleanup.callback(events.append, "off")
+            return True
+
+        with patch("ui.stream_worker.request_capture_power", acquire):
+            self.a.btn_single.click()
+            self.assertEqual(self.cam.calls, ["start", "stop"])
+            self.assertEqual(events, [])
+            self.win._auto_stream_target = self.a
+            self.win._start_auto_stream()
+            self.assertTrue(pump(lambda: self.a._stream.latest_frame is not None))
+            self.assertEqual(events, ["on"])
+            self.win.tabs.setCurrentWidget(self.b)
+            self.assertTrue(pump(lambda: self.b._latest_preview_bgr is not None))
+            self.assertEqual(events, ["on", "off", "on"])
+            self.win.close()
+            self.assertEqual(events, ["on", "off", "on", "off"])
+
+    def test_power_warning_does_not_stop_stream_or_open_dialog(self):
+        with patch("ui.stream_worker.request_capture_power", return_value=False):
+            self.a.btn_stream.click()
+            self.assertTrue(pump(lambda: self.a._latest_preview_bgr is not None))
+            self.assertIn("防睡眠", self.win.statusBar().currentMessage())
+            self.assertTrue(self.cam.grabbing)
+            self.a._err.assert_not_called()
+            self.a.btn_stream.click()
+
+    @unittest.skipUnless(sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS") == "true",
+                         "仅在可读取 powercfg 的 Windows CI 运行")
+    def test_windows_system_and_display_requests_during_live_stream(self):
+        def count_requests():
+            # 只统计本程序的申请理由，避免在公开日志中打印系统的其他进程。
+            result = subprocess.check_output(["powercfg.exe", "/requests"], timeout=15)
+            return result.replace(b"\x00", b"").count(b"RGB Capture")
+
+        idle = count_requests()
+        self.a.btn_stream.click()
+        self.assertTrue(pump(lambda: self.a._latest_preview_bgr is not None))
+        active = count_requests()
+        self.a.btn_disconnect.click()
+        stopped = count_requests()
+        print(f"RGB Capture powercfg /requests: idle={idle}, active={active}, disconnected={stopped}")
+        self.assertGreaterEqual(active, idle + 2)
+        self.assertEqual(stopped, idle)
 
     def test_stream_restarts_with_destination_calibration_and_no_stale_preview(self):
         self.a.start_streaming()
