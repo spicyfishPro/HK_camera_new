@@ -1,17 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec — RGB Capture(海康相机采集软件)。
-
-构建方式:
-    pyinstaller build.spec --distpath J:\ --workpath build_tmp --noconfirm
-
-产物结构:
-    J:\RGB_Capture\
-    ├── RGB_Capture.exe
-    ├── _internal\          (Python 运行时 + 依赖 + models，相机 SDK 由本机提供)
-    │   └── models\
-    ├── logs\               (运行时自动生成)
-    └── calibration\        (运行时自动生成)
-"""
+"""同一份源码在对应平台生成 Windows onedir 或原生 macOS 应用包。"""
+import platform
+import sys
 import json
 import re
 import runpy
@@ -21,6 +11,7 @@ from pathlib import Path
 
 block_cipher = None
 project_root = Path(SPECPATH).resolve()
+macos = sys.platform == 'darwin'
 
 # 生成到 PyInstaller 工作目录，不修改源码树中的版本文件。EXE 运行时从
 # bundle 读取这份快照，因此在没有 .git 的干净 Windows 电脑上也可追溯。
@@ -43,6 +34,8 @@ build_info_file.write_text(json.dumps({
     'app_version': app_version,
     'built_at_utc': datetime.now(timezone.utc).isoformat(timespec='seconds'),
     'git_commit': git_commit,
+    'platform': sys.platform,
+    'machine': platform.machine(),
 }, ensure_ascii=False, indent=2), encoding='utf-8')
 
 license_collector = runpy.run_path(str(project_root / 'scripts' / 'collect_third_party_licenses.py'))
@@ -108,7 +101,7 @@ exe = EXE(
     console=False,             # GUI 模式,不开黑色控制台
     disable_windowed_traceback=False,
     argv_emulation=False,
-    target_arch=None,
+    target_arch=platform.machine() if macos else None,
     codesign_identity=None,
     entitlements_file=None,
     # icon=None,  # 后续如果有 .ico 文件,写在这里
@@ -124,3 +117,29 @@ coll = COLLECT(
     upx_exclude=[],
     name='RGB_Capture',
 )
+
+
+if macos:
+    icon_file = generated_dir / 'RGB_Capture.icns'
+    subprocess.run(
+        [sys.executable, str(project_root / 'scripts' / 'macos_icon.py'), str(icon_file)],
+        check=True,
+    )
+    app = BUNDLE(
+        coll,
+        name='RGB Capture.app',
+        icon=str(icon_file),
+        bundle_identifier='com.spicyfishpro.rgb-capture',
+        version=app_version,
+        info_plist={
+            'CFBundleName': 'RGB Capture',
+            'CFBundleDisplayName': 'RGB Capture',
+            'CFBundleVersion': app_version,
+            'CFBundleDevelopmentRegion': 'zh_CN',
+            'LSMinimumSystemVersion': '14.0',
+            'NSHighResolutionCapable': True,
+            'NSCameraUsageDescription': '连接海康工业相机，预览并拍摄麦穗和籽粒。',
+            'NSLocalNetworkUsageDescription': '在局域网内发现和连接 GigE 工业相机并接收图像。',
+            'NSRemovableVolumesUsageDescription': '将采集的照片保存到你选择的移动硬盘。',
+        },
+    )

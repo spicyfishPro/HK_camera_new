@@ -118,7 +118,7 @@ class DeviceDialog(QDialog):
             button.setAutoDefault(False)
             button.clicked.connect(action)
         self.notice = _label(
-            "密钥由当前 Windows 账号保管。换电脑或换 Windows 账号需重新申请。"
+            "密钥由当前系统账号保管。换电脑或换系统账号需重新申请。"
         )
         self.notice.setObjectName("muted")
         self.notice.setMinimumHeight(40)
@@ -141,7 +141,7 @@ class DeviceDialog(QDialog):
         try:
             self.device.enrollment.start(self.station.text())
             self.notice.setText(
-                "关闭此窗口后仍会自动领取。重启软件时请使用同一 Windows 账号。"
+                "关闭此窗口后仍会自动领取。重启软件时请使用同一系统账号。"
             )
             self.reporter.wake_enrollment()
             self._render()

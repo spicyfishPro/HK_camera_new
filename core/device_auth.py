@@ -15,7 +15,8 @@ from uuid import UUID, uuid4
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
-from .device_credentials import WindowsVault
+from .device_credentials import system_vault
+from .network import https_context
 from .enrollment import DeviceError, Enrollment
 
 API_PREFIX = "/seed-inventory/api/v1/capture-device/"
@@ -43,7 +44,7 @@ def _valid_hex(s, size=64):
 
 def _post(action, body):
     # Direct HTTPS only, using the OS trust store. No redirects, proxy variables or cookies.
-    conn = http.client.HTTPSConnection("wheat.cau.edu.cn", timeout=6)
+    conn = http.client.HTTPSConnection("wheat.cau.edu.cn", timeout=6, context=https_context())
     try:
         conn.request(
             "POST",
@@ -83,7 +84,7 @@ def validated_candidates(hits, name):
 
 class DeviceClient:
     def __init__(self, vault=None, *, transport=None, clock=time.time):
-        self._vault = vault or WindowsVault()
+        self._vault = vault if vault is not None else system_vault()
         self._transport = transport or _post
         self._clock = clock
         self._lock = threading.RLock()
@@ -113,7 +114,7 @@ class DeviceClient:
             RecursionError,
             DeviceError,
         ):
-            self._error = "设备凭据无法读取，请使用原 Windows 账号和电脑，切勿覆盖原凭据。"
+            self._error = "设备凭据无法读取，请使用原电脑和系统账号，并检查凭据访问权限。切勿覆盖原凭据。"
 
     @property
     def credential_error(self):
@@ -150,7 +151,7 @@ class DeviceClient:
         try:
             self._vault.save(_encode(updated), first=first)
         except (OSError, ValueError):
-            raise DeviceError("无法保护或保存本机凭据，请检查 Windows 账号及磁盘权限。") from None
+            raise DeviceError("无法保护或保存本机凭据，请检查当前系统账号和凭据访问权限。") from None
         self._state = updated
 
     def _ready(self):

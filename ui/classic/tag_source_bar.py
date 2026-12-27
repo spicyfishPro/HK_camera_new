@@ -81,7 +81,7 @@ class TagSourceBar(QWidget):
         elif files:
             self._set_database(None, "发现多个挂牌库，请点击右上角「选择库」指定要用的文件。")
         else:
-            self._set_database(None, "软件目录未发现挂牌库，请点击右上角「选择库」打开管理员导出的文件。")
+            self._set_database(None, "默认目录未发现挂牌库，请点击右上角「选择库」打开管理员导出的文件。")
 
     def _browse(self):
         start = self.database.path.parent if self.database else self.directory

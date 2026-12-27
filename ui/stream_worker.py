@@ -180,7 +180,7 @@ class StreamWorker(QThread):
                     return
                 power_ok = request_capture_power(self._power)
             if not power_ok:
-                self.power_warning.emit("Windows 未能完整启用防睡眠和屏幕常亮，连续采集仍在运行")
+                self.power_warning.emit("未能完整启用防睡眠和屏幕常亮，连续采集仍在运行")
             self._stream_frames()
         except Exception as e:
             self.error.emit(f"取流异常: {e}")

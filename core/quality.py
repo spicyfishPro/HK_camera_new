@@ -82,7 +82,7 @@ def _ascii_temp_dir() -> Path:
 def _ascii_safe_model_paths(model: Path, rng: Path) -> tuple[str, str]:
     """返回 cv2 能读的 (model, range) 路径字符串,必要时复制到 ASCII 目录。"""
     sm, sr = str(model), str(rng)
-    if _is_ascii(sm) and _is_ascii(sr):
+    if sys.platform != "win32" or (_is_ascii(sm) and _is_ascii(sr)):
         return sm, sr
     # 先试短路径
     short_m, short_r = _short_path(model), _short_path(rng)

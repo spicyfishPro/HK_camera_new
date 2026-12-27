@@ -28,6 +28,8 @@ PACKAGES = {
     "pyinstaller": "build tool and bundled bootloader",
     "pyinstaller-hooks-contrib": "build tool and runtime hooks",
 }
+if sys.platform == "darwin":
+    PACKAGES["truststore"] = "runtime"
 
 
 def is_notice(path):

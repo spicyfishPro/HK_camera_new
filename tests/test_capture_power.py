@@ -74,8 +74,8 @@ class PowerRequestTests(unittest.TestCase):
         self.assertEqual(self.api.PowerClearRequest.call_count, 2)
         self.api.CloseHandle.assert_called_once_with(self.handle)
 
-    def test_non_windows_does_not_load_native_api(self):
-        power.sys.platform = "darwin"
+    def test_other_systems_do_not_load_native_api(self):
+        power.sys.platform = "linux"
         self.assertTrue(power.request_capture_power(self.cleanup))
         self.cleanup.close()
         self.loader.assert_not_called()

@@ -21,6 +21,8 @@ def verify_bundle(bundle):
         "PyQt6", "PyQt6-Qt6", "PyQt6-sip", "opencv-contrib-python",
         "zxing-cpp", "numpy", "tifffile", "cryptography", "cffi", "pycparser", "pyinstaller", "pyinstaller-hooks-contrib", "CPython",
     }
+    if manifest["platform"] == "darwin":
+        expected.add("truststore")
     if {p["name"] for p in manifest["packages"]} != expected:
         raise RuntimeError("License manifest does not cover the expected distributions")
     for package in manifest["packages"]:

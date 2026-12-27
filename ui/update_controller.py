@@ -5,7 +5,8 @@ import logging
 import sys
 import threading
 
-from PyQt6.QtCore import QObject, QSettings, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, QSettings, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QCheckBox, QDialog, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout,
 )
@@ -14,7 +15,9 @@ from core.build_info import APP_VERSION
 from core.paths import ROOT_USER
 from core.update_install import discard_download
 from core.update_package import EXE, UpdateError
-from core.updates import Cancelled, Download, Release, check_latest, download
+from core.updates import (
+    Cancelled, Download, MacRelease, Release, check_latest, check_mac_latest, download,
+)
 
 log = logging.getLogger(__name__)
 
@@ -61,6 +64,7 @@ class UpdateController(QObject):
     def __init__(self, window):
         super().__init__(window)
         self.window = window
+        self.macos = sys.platform == "darwin"
         self.available = (sys.platform == "win32" and getattr(sys, "frozen", False)
                           and ROOT_USER.joinpath(EXE).is_file())
         self.settings = QSettings("Wheat", "RGB_Capture")
@@ -80,7 +84,7 @@ class UpdateController(QObject):
         self._build_dialog()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._auto)
-        if self.available:
+        if self.available or (self.macos and getattr(sys, "frozen", False)):
             self.timer.start(12 * 60 * 60 * 1000)
             QTimer.singleShot(8000, self._auto)
 
@@ -103,12 +107,15 @@ class UpdateController(QObject):
         layout.addWidget(self.meter)
         self.auto = QCheckBox("启动后及每 12 小时自动检查 GitHub 正式版")
         self.auto.setChecked(self.settings.value("updates/check", True, type=bool))
-        self.auto.setEnabled(self.available)
+        self.auto.setEnabled(self.available or self.macos)
         self.auto.toggled.connect(lambda enabled: self.settings.setValue("updates/check", enabled))
         layout.addWidget(self.auto)
         privacy = QLabel("保留照片、校正、挂牌库、拍摄进度和设备授权。\n"
                          "确认后才会安装。请先关闭其他采集窗口。")
         privacy.setWordWrap(True)
+        if self.macos:
+            privacy.setText("下载 macos-arm64 完整包并核对校验值。等照片保存完毕，退出软件后替换应用。"
+                            "设备授权和采集记录保留在本机。")
         layout.addWidget(privacy)
         row = QHBoxLayout()
         self.close_btn = QPushButton("关闭")
@@ -133,12 +140,12 @@ class UpdateController(QObject):
         self.box.open()
 
     def _auto(self):
-        if (self.available and self.auto.isChecked() and not self.stopped and not self.busy
+        if ((self.available or self.macos) and self.auto.isChecked() and not self.stopped and not self.busy
                 and not self.package and not self.box.isVisible()):
             self._start()
 
     def _start(self, target: Release | None = None):
-        if self.busy or self.stopped:
+        if self.busy or self.stopped or (self.macos and target is not None):
             return
         self.busy = True
         cancel = self.cancel = threading.Event()
@@ -154,8 +161,12 @@ class UpdateController(QObject):
 
         def work():
             try:
-                result = (download(target, ROOT_USER, cancel, self.progress.emit, status=self.transfer.emit)
-                          if target else check_latest(APP_VERSION))
+                if self.macos:
+                    result = check_mac_latest(APP_VERSION)
+                elif target:
+                    result = download(target, ROOT_USER, cancel, self.progress.emit, status=self.transfer.emit)
+                else:
+                    result = check_latest(APP_VERSION)
             except Exception as exc:
                 result = exc
             if cancel.is_set() and isinstance(result, Download):
@@ -197,6 +208,14 @@ class UpdateController(QObject):
         self.action.setEnabled(True)
         self.close_btn.setText("关闭")
         self.meter.hide()
+        if self.macos:
+            self.release = None
+        if isinstance(result, MacRelease):
+            self.release = result
+            self.button.setText(f"有新版 {result.version}")
+            self.action.setText("打开 Mac 下载页")
+            self.message.setText(f"发现适用于 Apple 芯片的正式版 {result.version}。")
+            return
         if isinstance(result, Download):
             self.package = result
             self._ready()
@@ -242,6 +261,9 @@ class UpdateController(QObject):
             self.cancel.set()
             self.action.setEnabled(False)
             self.message.setText("正在取消…")
+        elif self.macos and isinstance(self.release, MacRelease):
+            if not QDesktopServices.openUrl(QUrl(self.release.page)):
+                self.message.setText(f"请在浏览器中打开 {self.release.page}")
         elif self.package is None:
             self._start(self.release)
         else:

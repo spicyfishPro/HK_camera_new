@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+import sys
 from ctypes import byref, cast, memset, POINTER, sizeof
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,58 +22,71 @@ log = logging.getLogger(__name__)
 _sdk_problem = ""
 
 try:
-    with installed_mvs():
-        from MvCameraControl_class import (  # type: ignore
-            MvCamera,
-            MV_CC_DEVICE_INFO,
-            MV_CC_DEVICE_INFO_LIST,
-            MV_FRAME_OUT,
-            MV_SAVE_IMAGE_TO_FILE_PARAM_EX,
-            MVCC_FLOATVALUE,
-            MVCC_INTVALUE_EX,
-            MVCC_ENUMVALUE,
+    if sys.platform == "darwin":
+        from .mac_mvs import (
+            MvCamera, MV_CC_DEVICE_INFO, MV_CC_DEVICE_INFO_LIST, MV_FRAME_OUT,
+            MVCC_FLOATVALUE, MVCC_INTVALUE_EX, MVCC_ENUMVALUE,
+            MV_ACCESS_Exclusive, MV_GIGE_DEVICE, MV_USB_DEVICE, MV_GENTL_GIGE_DEVICE,
+            MV_TRIGGER_MODE_OFF, PixelType_Gvsp_BayerBG8, PixelType_Gvsp_BayerRG8,
+            PixelType_Gvsp_BayerGB8, PixelType_Gvsp_BayerGR8, PixelType_Gvsp_Mono8,
+            PixelType_Gvsp_RGB8_Packed, PixelType_Gvsp_BGR8_Packed,
+            PixelType_Gvsp_YUV422_Packed, PixelType_Gvsp_YUV422_YUYV_Packed,
         )
-        from CameraParams_const import (  # type: ignore
-            MV_ACCESS_Exclusive,
-            MV_GIGE_DEVICE,
-            MV_USB_DEVICE,
-            MV_GENTL_GIGE_DEVICE,
-            MV_GENTL_CAMERALINK_DEVICE,
-            MV_GENTL_CXP_DEVICE,
-            MV_GENTL_XOF_DEVICE,
-        )
-        from CameraParams_header import MV_TRIGGER_MODE_OFF  # type: ignore
-        from PixelType_header import (  # type: ignore
-            PixelType_Gvsp_BayerBG8,
-            PixelType_Gvsp_BayerRG8,
-            PixelType_Gvsp_BayerGB8,
-            PixelType_Gvsp_BayerGR8,
-            PixelType_Gvsp_Mono8,
-            PixelType_Gvsp_RGB8_Packed,
-            PixelType_Gvsp_BGR8_Packed,
-            PixelType_Gvsp_YUV422_Packed,
-            PixelType_Gvsp_YUV422_YUYV_Packed,
-        )
-        from CameraParams_header import (  # type: ignore
-            MV_Image_Png,
-            MV_Image_Jpeg,
-            MV_Image_Bmp,
-            MV_Image_Tif,
-        )
+        _TLAYER_ALL = MV_GIGE_DEVICE | MV_USB_DEVICE
+        _IMG_TYPE_MAP = dict.fromkeys(("png", "jpg", "jpeg", "bmp", "tif", "tiff"))
+    else:
+        with installed_mvs():
+            from MvCameraControl_class import (  # type: ignore
+                MvCamera,
+                MV_CC_DEVICE_INFO,
+                MV_CC_DEVICE_INFO_LIST,
+                MV_FRAME_OUT,
+                MV_SAVE_IMAGE_TO_FILE_PARAM_EX,
+                MVCC_FLOATVALUE,
+                MVCC_INTVALUE_EX,
+                MVCC_ENUMVALUE,
+            )
+            from CameraParams_const import (  # type: ignore
+                MV_ACCESS_Exclusive,
+                MV_GIGE_DEVICE,
+                MV_USB_DEVICE,
+                MV_GENTL_GIGE_DEVICE,
+                MV_GENTL_CAMERALINK_DEVICE,
+                MV_GENTL_CXP_DEVICE,
+                MV_GENTL_XOF_DEVICE,
+            )
+            from CameraParams_header import MV_TRIGGER_MODE_OFF  # type: ignore
+            from PixelType_header import (  # type: ignore
+                PixelType_Gvsp_BayerBG8,
+                PixelType_Gvsp_BayerRG8,
+                PixelType_Gvsp_BayerGB8,
+                PixelType_Gvsp_BayerGR8,
+                PixelType_Gvsp_Mono8,
+                PixelType_Gvsp_RGB8_Packed,
+                PixelType_Gvsp_BGR8_Packed,
+                PixelType_Gvsp_YUV422_Packed,
+                PixelType_Gvsp_YUV422_YUYV_Packed,
+            )
+            from CameraParams_header import (  # type: ignore
+                MV_Image_Png,
+                MV_Image_Jpeg,
+                MV_Image_Bmp,
+                MV_Image_Tif,
+            )
 
-        _TLAYER_ALL = (
-            MV_GIGE_DEVICE | MV_USB_DEVICE | MV_GENTL_CAMERALINK_DEVICE
-            | MV_GENTL_CXP_DEVICE | MV_GENTL_XOF_DEVICE
-        )
+            _TLAYER_ALL = (
+                MV_GIGE_DEVICE | MV_USB_DEVICE | MV_GENTL_CAMERALINK_DEVICE
+                | MV_GENTL_CXP_DEVICE | MV_GENTL_XOF_DEVICE
+            )
 
-        _IMG_TYPE_MAP = {
-            "png": MV_Image_Png,
-            "jpg": MV_Image_Jpeg,
-            "jpeg": MV_Image_Jpeg,
-            "bmp": MV_Image_Bmp,
-            "tif": MV_Image_Tif,
-            "tiff": MV_Image_Tif,
-        }
+            _IMG_TYPE_MAP = {
+                "png": MV_Image_Png,
+                "jpg": MV_Image_Jpeg,
+                "jpeg": MV_Image_Jpeg,
+                "bmp": MV_Image_Bmp,
+                "tif": MV_Image_Tif,
+                "tiff": MV_Image_Tif,
+            }
 except (ImportError, OSError, AttributeError, ValueError, TypeError, SyntaxError, RuntimeError) as exc:
     # 支持先注册设备，之后安装 MVS。禁止在缺少绑定时调用底层相机方法。
     _sdk_problem = str(exc) or type(exc).__name__
@@ -434,10 +448,13 @@ class HikCamera:
     def _frame_to_bgr(self, frame: "MV_FRAME_OUT") -> np.ndarray:
         import cv2
 
-        w = frame.stFrameInfo.nWidth
-        h = frame.stFrameInfo.nHeight
-        pix = frame.stFrameInfo.enPixelType
-        n_bytes = frame.stFrameInfo.nFrameLen
+        info = frame.stFrameInfo
+        w = info.nExtendWidth or info.nWidth
+        h = info.nExtendHeight or info.nHeight
+        pix = info.enPixelType
+        n_bytes = info.nFrameLenEx or info.nFrameLen
+        if not w or not h or not n_bytes or n_bytes > 1024**3:
+            raise CameraError("无效的图像尺寸或数据长度", 0x80000005)
 
         buf = (ctypes.c_ubyte * n_bytes)()
         ctypes.memmove(buf, frame.pBufAddr, n_bytes)
@@ -484,6 +501,9 @@ class HikCamera:
         if ext not in _IMG_TYPE_MAP:
             raise ValueError(f"不支持的图片格式: .{ext}")
 
+        if sys.platform == "darwin":
+            self._save_via_cv2(frame, path, quality)
+            return
         # SDK 需要 ANSI 路径,中文路径走 fallback(转 cv2 写)
         try:
             c_path = str(path).encode("ascii")

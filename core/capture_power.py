@@ -1,4 +1,4 @@
-"""Windows 连续采集的临时电源请求。每条取流线程独立持有，不改电源计划。"""
+"""连续采集的临时电源请求。每条取流线程独立持有，不改系统电源设置。"""
 from __future__ import annotations
 
 import ctypes
@@ -54,6 +54,9 @@ def _call(api, name, *args):
 
 def request_capture_power(cleanup: ExitStack) -> bool:
     """成功取流后调用一次。停止时可从其他线程关闭 cleanup，即使 SDK 仍在等帧。"""
+    if sys.platform == "darwin":
+        from .mac_system import request_power
+        return request_power(cleanup)
     if sys.platform != "win32":
         return True
     try:

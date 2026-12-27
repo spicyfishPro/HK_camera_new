@@ -10,7 +10,7 @@ from .paths import LOGS_DIR as _LOG_DIR
 
 
 def setup_logging(level: int = logging.INFO) -> logging.Logger:
-    _LOG_DIR.mkdir(exist_ok=True)
+    _LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_file = _LOG_DIR / f"{datetime.now():%Y-%m-%d}.log"
 
     fmt = logging.Formatter(

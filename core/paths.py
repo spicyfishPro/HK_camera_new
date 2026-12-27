@@ -4,6 +4,7 @@
     user_data_dir(): **可写**的用户数据目录(logs、calibration、capture_log.csv)
         - dev:           项目根 HK_camera_new/
         - frozen (exe):  exe 所在目录(用户能直接看到)
+        - frozen (app):  当前用户的 Application Support，允许从只读位置运行
 
     bundle_dir():    **只读**的资源目录(BRISQUE 模型 等)
         - dev:           项目根 HK_camera_new/
@@ -25,8 +26,10 @@ def _is_frozen() -> bool:
 
 
 def user_data_dir() -> Path:
-    """可写的用户数据目录。打包后 = exe 所在目录;dev = 项目根。"""
+    """macOS 的签名应用包内不允许写日志、校正或补传队列。"""
     if _is_frozen():
+        if sys.platform == "darwin":
+            return Path.home() / "Library" / "Application Support" / "RGB Capture"
         return Path(sys.executable).resolve().parent
     # 项目根 = core/paths.py 的爷爷目录
     return Path(__file__).resolve().parent.parent

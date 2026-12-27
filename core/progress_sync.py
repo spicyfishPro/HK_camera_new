@@ -16,6 +16,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .device_auth import DeviceError
+from .network import https_opener
 from .spike_workflow import validate_reps
 
 DEVICE_PREFIX = 'key:device-v1:'
@@ -305,7 +306,7 @@ class SyncService:
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, *args, **kwargs):
                 return None
-        opener = urllib.request.build_opener(NoRedirect)
+        opener = https_opener(NoRedirect)
         try:
             with opener.open(request, timeout=5) as reply:
                 return reply.status, json.loads(reply.read(256 * 1024))
@@ -328,7 +329,7 @@ class SyncService:
             try:
                 self._sync_device(generation)
                 if self.outbox.other_device_waiting(self.device.device_id):
-                    self.device_error = '部分记录属于其他设备，请回原拍照电脑和 Windows 账号补传'
+                    self.device_error = '部分记录属于其他设备，请回原拍照电脑和系统账号补传'
                 else:
                     self.device_error = ''
             except DeviceError as exc:

@@ -1,12 +1,20 @@
-"""Windows 私钥只在本机当前 Windows 账号下解封；程序目录不含凭据。"""
+"""按系统选择 DPAPI 或登录钥匙串，采集目录和应用包不保存设备私钥。"""
 
 from __future__ import annotations
 
 import ctypes
 import os
+import sys
 import tempfile
 from ctypes import wintypes
 from pathlib import Path
+
+
+def system_vault():
+    if sys.platform == "darwin":
+        from .mac_system import MacVault
+        return MacVault()
+    return WindowsVault()
 
 
 class _Blob(ctypes.Structure):

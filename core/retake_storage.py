@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from .file_commit import commit_new_file
+
 log = logging.getLogger(__name__)
 
 
@@ -74,10 +76,8 @@ def replace_selected(original, images, saver):
                 except OSError:
                     shutil.copy2(raw, backup)
                 os.replace(staged[raw], raw)
-            elif os.name == "nt":
-                os.rename(staged[raw], raw)
             else:
-                os.link(staged[raw], raw)
+                commit_new_file(staged[raw], raw)
         try:
             os.replace(staged[main], main)
         except BaseException:

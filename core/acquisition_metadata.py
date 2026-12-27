@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 
 from .build_info import get_build_info
+from .file_commit import commit_new_file
 
 
 log = logging.getLogger(__name__)
@@ -407,11 +408,8 @@ def save_bgr_atomic(bgr: np.ndarray, path: Path, metadata: CaptureMetadata,
         result = save_bgr_with_metadata(bgr, temporary, metadata)
         if overwrite:
             os.replace(temporary, path)
-        elif os.name == "nt":
-            # Windows rename 不覆盖现有目标，兼容 NTFS 与 exFAT。
-            os.rename(temporary, path)
         else:
-            os.link(temporary, path)  # O_EXCL 语义；不覆盖外部新建的同名照片。
+            commit_new_file(temporary, path)
         return replace(result, path=path)
     finally:
         temporary.unlink(missing_ok=True)

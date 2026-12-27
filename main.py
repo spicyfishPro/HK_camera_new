@@ -26,6 +26,9 @@ from ui.main_window import MainWindow  # noqa: E402
 
 
 def main() -> int:
+    if sys.platform == "darwin" and sys.argv[1:] == ["--self-test"]:
+        from ui.mac_self_test import run
+        return run()
     setup_logging()
     camera_problem = ""
     try:
@@ -40,7 +43,8 @@ def main() -> int:
     win.show()
     if camera_problem:
         win._cancel_auto_connect()
-        win.set_right_status("未加载相机组件，请按安装说明安装 MVS 开发套件并重启，仍可办理设备授权")
+        component = "MVS 5.0 Mac 版" if sys.platform == "darwin" else "MVS 开发套件"
+        win.set_right_status(f"相机组件不可用，请安装 {component} 并重启，仍可办理设备授权")
         win.statusBar().setToolTip(camera_problem)
     def confirm_start():
         stage = acknowledge_startup(ROOT_USER, sys.argv[1:])
@@ -55,7 +59,7 @@ def main() -> int:
                 QTimer.singleShot(1000, lambda: cleanup(tries + 1))
         QTimer.singleShot(1500, cleanup)
 
-    if getattr(sys, "frozen", False):
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
         QTimer.singleShot(0, confirm_start)
     try:
         code = app.exec()

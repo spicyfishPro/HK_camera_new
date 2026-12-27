@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 
+from .network import https_opener
 from .update_delta import DELTA, DELTA_SIG, delta_message, delta_name, verify_delta
 from .update_install import ARCHIVE, discard_download, new_stage, start_updater
 from .update_package import (
@@ -72,6 +73,54 @@ class Cancelled(UpdateError):
     pass
 
 
+def mac_asset_name(version: str) -> str:
+    version_key(version)
+    return f"RGB_Capture-v{version}-macos-arm64.zip"
+
+
+@dataclass(frozen=True)
+class MacRelease:
+    """Mac 仅跳转到核对过的发行页，绝不交给 Windows 安装器。"""
+    version: str
+
+    @property
+    def page(self):
+        return f"{WEB}/tag/v{self.version}"
+
+
+def check_mac_latest(current: str) -> MacRelease | None:
+    try:
+        data = json.loads(_read(API, 1024**2))
+    except (ValueError, TypeError) as exc:
+        raise UpdateError("无法解析 GitHub 发行信息") from exc
+    if (not isinstance(data, dict) or data.get("draft") is not False
+            or data.get("prerelease") is not False or not isinstance(data.get("tag_name"), str)
+            or not data["tag_name"].startswith("v")):
+        raise UpdateError("未找到可用的正式版")
+    version = data["tag_name"][1:]
+    if version_key(version) <= version_key(current):
+        return None
+    archive = mac_asset_name(version)
+    expected = {archive, archive + ".sha256"}
+    if not isinstance(data.get("assets"), list):
+        raise UpdateError("获取正式版附件失败")
+    found = set()
+    for item in data["assets"]:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            continue
+        name = item["name"]
+        if name not in expected:
+            continue
+        if (name in found or item.get("state") != "uploaded"
+                or item.get("browser_download_url") != f"{WEB}/download/v{version}/{name}"
+                or type(item.get("size")) is not int or not 0 < item["size"] <= MAX_DOWNLOAD):
+            raise UpdateError("Mac 安装包的附件地址或状态异常")
+        found.add(name)
+    if found != expected:
+        raise UpdateError("新版本暂未提供完整的 Apple 芯片 Mac 安装包，请稍后再试。")
+    return MacRelease(version)
+
+
 def _trusted(url: str):
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or parsed.netloc.lower() not in HOSTS:
@@ -91,7 +140,7 @@ def _open(url, timeout=12):
         "Accept": "application/vnd.github+json" if url == API else "*/*",
         "Cache-Control": "no-cache",
     })
-    response = urllib.request.build_opener(_GitHubRedirect).open(request, timeout=timeout)
+    response = https_opener(_GitHubRedirect).open(request, timeout=timeout)
     try:
         _trusted(response.geturl())
         if response.status != 200:

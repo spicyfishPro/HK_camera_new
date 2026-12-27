@@ -2,70 +2,175 @@ name: CI
 
 on:
   push:
+    branches: ["**"]  # Tag builds use this same matrix via release.yml.
   pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      build_deltas:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  test:
-    name: Windows tests
-    runs-on: windows-latest
-    timeout-minutes: 20
+  build:
+    name: Test and build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x86_64
+            runner: windows-latest
+            python_arch: x64
+            qt: windows
+          - target: macos-arm64
+            runner: macos-15
+            python_arch: arm64
+            qt: offscreen
     env:
       PYTHONUTF8: "1"
-      QT_QPA_PLATFORM: windows
+      QT_QPA_PLATFORM: ${{ matrix.qt }}
+      PYINSTALLER_STRICT_BUNDLE_CODESIGN_ERROR: "1"
+      PYINSTALLER_VERIFY_BUNDLE_SIGNATURE: "1"
 
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Set up Python 3.12
+      - name: Set up native Python 3.12
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
+          architecture: ${{ matrix.python_arch }}
           cache: pip
 
+      - name: Verify architecture and release version
+        shell: python
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          import os, platform, struct, sys
+          sys.path.insert(0, os.getcwd())
+          from core.build_info import APP_VERSION
+          system = platform.system()
+          arch = platform.machine().lower()
+          print(system, platform.release(), arch, APP_VERSION)
+          targets = {("Windows", "amd64"): "windows-x86_64", ("Darwin", "arm64"): "macos-arm64"}
+          if struct.calcsize("P") != 8 or targets.get((system, arch)) != os.environ["TARGET"]:
+              raise SystemExit("Wrong operating system or Python architecture")
+          if os.environ["GITHUB_REF_TYPE"] == "tag" and os.environ["GITHUB_REF_NAME"] != f"v{APP_VERSION}":
+              raise SystemExit("Tag does not match APP_VERSION")
+
       - name: Install dependencies
-        shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install --only-binary=:all: -r requirements.txt
+          python -m pip check
 
       - name: Compile Python sources
-        run: python -m compileall -q core ui tests scripts
+        run: python -m compileall -q main.py core ui tests scripts
 
-      - name: Run unit tests
+      - name: Run unit and platform tests
         run: python -m unittest discover -s tests -v
 
-      - name: Check capture UI at 125 and 150 percent scaling
-        shell: pwsh
-        run: |
-          foreach ($scale in @("1.25", "1.5")) {
-            $env:QT_SCALE_FACTOR = $scale
-            python -m unittest discover -s tests -p test_capture_ui.py -v
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            python -m unittest discover -s tests -p test_device_enrollment.py -v
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
-      - name: Render capture UI for visual review
-        shell: pwsh
-        run: |
-          foreach ($scale in @("1", "1.25", "1.5")) {
-            $env:QT_SCALE_FACTOR = $scale
-            python scripts/render_capture_ui.py --output ui-validation
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+      - name: Check scaled layouts and render native UI previews
+        run: python scripts/check_ui.py
 
       - name: Upload UI validation screenshots
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: capture-ui-preview
+          name: capture-ui-preview-${{ matrix.target }}
           path: ui-validation/*.png
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build application
+        run: python -m PyInstaller build.spec --noconfirm --clean --distpath dist --workpath build_tmp
+
+      - name: Verify, package and launch Apple silicon app with Cocoa
+        if: runner.os == 'macOS'
+        run: python scripts/package_macos.py "dist/RGB Capture.app" release
+
+      - name: Build independent Windows updater
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --noupx --onefile --windowed --paths . --name RGB_Update --distpath dist/RGB_Capture/_internal --workpath build_tmp/updater --specpath build_tmp scripts/update_helper.py
+
+      - name: Validate and package build
+        id: package
+        env:
+          BUILD_DELTAS: ${{ inputs.build_deltas || false }}
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $exe = "dist/RGB_Capture/RGB_Capture.exe"
+          $buildInfo = "dist/RGB_Capture/_internal/build_info.json"
+          $model = "dist/RGB_Capture/_internal/models/brisque_model_live.yml"
+          if (Test-Path "dist/RGB_Capture/_internal/MvImport") {
+            throw "MVS SDK must be installed separately"
+          }
+          Get-Content docs/INSTALL.txt -Encoding utf8 | Set-Content dist/RGB_Capture/INSTALL.txt -Encoding utf8BOM
+          $license = "dist/RGB_Capture/_internal/LICENSE"
+          $notices = "dist/RGB_Capture/_internal/THIRD_PARTY_NOTICES.md"
+          $licenseManifest = "dist/RGB_Capture/_internal/licenses/installed/manifest.json"
+          $sdkNotice = "dist/RGB_Capture/_internal/docs/licensing/HIKROBOT.md"
+          foreach ($required in @($exe, "dist/RGB_Capture/_internal/RGB_Update.exe", $buildInfo, $model, "dist/RGB_Capture/INSTALL.txt", $license, $notices, $licenseManifest, $sdkNotice)) {
+            if (-not (Test-Path $required -PathType Leaf)) {
+              throw "Required build output is missing: $required"
+            }
+          }
+          python scripts/verify_license_bundle.py dist/RGB_Capture/_internal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $version = (python -c "from core.build_info import APP_VERSION; print(APP_VERSION)").Trim()
+          $archiveName = "RGB_Capture-v$version-windows-x86_64.zip"
+          python scripts/package_windows.py dist/RGB_Capture release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:BUILD_DELTAS -eq "true") {
+            python scripts/build_deltas.py "release/$archiveName" --recent
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          "archive_name=$archiveName" >> $env:GITHUB_OUTPUT
+
+      - name: Check packaged Windows start and shutdown without a camera
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP "RGB Capture smoke"
+          Expand-Archive -Path "release/${{ steps.package.outputs.archive_name }}" -DestinationPath $dest
+          $proc = Start-Process -FilePath (Join-Path $dest "RGB_Capture.exe") -WorkingDirectory $dest -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(60)
+            do {
+              Start-Sleep -Milliseconds 250
+              $proc.Refresh()
+              if ($proc.HasExited) { throw "Unexpected exit before main window: $($proc.ExitCode)" }
+              if ((Get-Date) -gt $deadline) { throw "Main window timed out: $($proc.MainWindowTitle)" }
+            } while ($proc.MainWindowTitle -notlike "RGB Capture *")
+            Write-Host "Opened $($proc.MainWindowTitle) without vendor SDK"
+            Start-Sleep -Seconds 2
+            if (-not $proc.CloseMainWindow() -or -not $proc.WaitForExit(15000) -or $proc.ExitCode -ne 0) {
+              throw "Application did not close cleanly"
+            }
+          } finally {
+            if (-not $proc.HasExited) { $proc.Kill() }
+          }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: RGB_Capture-${{ matrix.target }}
+          path: release/*
           if-no-files-found: error
           retention-days: 14

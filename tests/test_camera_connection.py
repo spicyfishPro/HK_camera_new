@@ -49,7 +49,8 @@ def load_camera_wrapper(missing=False):
     module = importlib.util.module_from_spec(spec)
     stubs = {name: shim for name in ("MvCameraControl_class", "CameraParams_header",
                                       "CameraParams_const", "PixelType_header")}
-    with patch.dict(sys.modules, {spec.name: module, **stubs}), patch(
+    # 在两个平台都执行 Windows 厂商示例接口契约，Mac 原生接口另有独立测试。
+    with patch.object(sys, "platform", "win32"), patch.dict(sys.modules, {spec.name: module, **stubs}), patch(
             "core.mvs_loader.installed_mvs", return_value=nullcontext(),
             side_effect=ImportError("missing test SDK") if missing else None):
         spec.loader.exec_module(module)

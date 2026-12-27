@@ -1,7 +1,7 @@
 """应用版本与构建来源信息。
 
 开发模式下读取当前 Git 提交；PyInstaller 构建会把 ``build_info.json``
-打进只读资源目录，从而让离线 Windows EXE 仍能报告准确的构建来源。
+打进只读资源目录，从而让离线 Windows 和 Mac 应用仍能报告准确的构建来源。
 """
 from __future__ import annotations
 

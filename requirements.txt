@@ -8,12 +8,14 @@ opencv-contrib-python==4.13.0.92
 # 多码与未解码候选也要拦截，预览和快门使用同一个离线解码器。
 zxing-cpp==3.0.0
 numpy==2.4.4
-# 该版本要求 Python >= 3.12；Windows 打包环境需保持一致
+# 该版本要求 Python >= 3.12，两个平台打包环境保持一致
 tifffile==2026.7.14
 # 设备授权签名与验签，Windows 使用系统 DPAPI 保护每台机器的私钥。
 cryptography==48.0.1
 cffi==2.1.1
 pycparser==3.12
+# macOS 应用使用系统证书验证平台和 GitHub 连接。
+truststore==0.10.5; sys_platform == "darwin"
 
-# 打包用(运行不需要,只在生成 exe 时用)
+# 打包用（生成 Windows exe 与 macOS app）
 pyinstaller==6.20.0

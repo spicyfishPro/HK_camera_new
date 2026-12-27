@@ -8,7 +8,7 @@ from test_capture_ui import pump
 from test_qr_ui import QApplication, MainWindow, _FakeScorer
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
-from core.updates import DeltaAsset, Download, Release
+from core.updates import DeltaAsset, Download, MacRelease, Release
 from ui.update_controller import install_blocked
 
 
@@ -23,6 +23,7 @@ class UpdateTests(unittest.TestCase):
         self.win.show()
         self.win._cancel_auto_connect()
         self.ui = self.win.updates
+        self.ui.macos = False  # 跨平台回归 Windows 更新器。Mac 下载页另测。
         self.ui.available = True
         self.ui.auto.blockSignals(True)
         self.ui.auto.setChecked(True)
@@ -36,6 +37,28 @@ class UpdateTests(unittest.TestCase):
     def tearDown(self):
         self.win.close()
         self.app.processEvents()
+
+    def test_mac_opens_only_published_mac_page_without_running_windows_updater(self):
+        self.ui.available = False
+        self.ui.macos = True
+        release = MacRelease("3.1.0")
+        with patch("ui.update_controller.check_mac_latest", return_value=release) as check, patch(
+                "ui.update_controller.download") as download, patch(
+                "ui.update_controller.check_latest") as windows, patch(
+                "ui.update_controller.QDesktopServices.openUrl", return_value=True) as open_page:
+            self.ui._auto()
+            self.assertTrue(pump(lambda: self.ui.release == release))
+            check.assert_called_once()
+            open_page.assert_not_called()
+            self.ui.button.click()
+            self.ui.action.click()
+            open_page.assert_called_once()
+            self.assertEqual(open_page.call_args.args[0].toString(), release.page)
+            self.assertIsNone(self.ui.install)
+            self.assertIsNone(self.ui.package)
+            self.assertTrue(self.win.isVisible())
+            windows.assert_not_called()
+            download.assert_not_called()
 
     def test_background_has_no_popup_and_offline_does_not_block_ui(self):
         gate = threading.Event()
