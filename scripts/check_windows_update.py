@@ -11,13 +11,16 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 
 from capture_fixtures import tag_payload, write_tag_database
+from core import updates
 from core.build_info import APP_VERSION
 from core.device_auth import DeviceClient, _encode
 from core.device_credentials import WindowsVault
@@ -28,7 +31,7 @@ from core.update_package import (
     BLOCK, EXE, HELPER, INFO, INTERNAL, MANIFEST, MAX_DOWNLOAD, asset_name,
     file_hash, installed_files, verify_package, version_key,
 )
-from core.updates import API, Release, _open, _read, check_latest, download
+from core.updates import API, Release, _open, _read
 from device_fixtures import LabDevice
 
 
@@ -36,6 +39,7 @@ BASELINES = {
     "2.9": "34e793cdfb2504abe9ebe7d807ba7ea6cb8bb541f9781dbbb5b7a5c89ee97636",
     "2.10": "3989ca0c156763df78d272436fc29ceb598e26251c0c3c9269ee1b9bcb84f4eb",
     "3.0": "ac7abf4b1771389888c42863337890dd548fac029b0f14be17d7cce69eb19b19",
+    "3.0.1": "647243051bd64be0a3276d9382ff54ac22664d17ed7281bc3e2ec279ddcd17d8",
 }
 
 
@@ -52,10 +56,34 @@ def old_app(root: Path, work: Path, version: str):
         raise ValueError("基准发行包不匹配")
     verify_package(baseline, version, digest, _read(old.url + ".sig", 64), extract=root)
     assert json.loads((root / INFO).read_bytes())["app_version"] == old.version
+    print(f"Baseline {version} signature OK, SHA256 {digest}", flush=True)
 
 
-def stage_delta(root, version, archive, digest, signature, proof):
-    """用待发布附件模拟 GitHub 响应。实际执行检查、选包、下载、验签和还原预检。"""
+@contextmanager
+def installed_client(root: Path, version: str):
+    """仅从已验签、已校验清单的旧版 EXE 加载更新模块，和候选版代码隔离。"""
+    if version_key(version) < version_key("3.0.1"):
+        yield updates
+        return
+    from PyInstaller.archive.readers import CArchiveReader
+
+    exe = CArchiveReader(str(root / EXE))
+    pyz = exe.open_embedded_archive(next(n for n in exe.toc if n.lower().endswith(".pyz")))
+    package = ModuleType("_installed_capture")
+    package.__path__ = []
+    with patch.dict(sys.modules, {package.__name__: package}):
+        for name in ("update_package", "update_delta", "update_install", "updates"):
+            module = ModuleType(f"{package.__name__}.{name}")
+            module.__package__ = package.__name__
+            sys.modules[module.__name__] = module
+            setattr(package, name, module)
+            exec(pyz.extract(f"core.{name}"), module.__dict__)
+        print(f"Using {version} downloader and verifier from installed {EXE}", flush=True)
+        yield package.updates
+
+
+def stage_delta(root, version, archive, digest, signature, proof, *, public=False):
+    """发布前只模拟 GitHub 响应。发布后可从真实 GitHub 入口再验收同一补丁。"""
     release = Release(APP_VERSION)
     delta = archive.parent / delta_name(version, APP_VERSION)
     delta_url = release.delta_url(version)
@@ -69,8 +97,14 @@ def stage_delta(root, version, archive, digest, signature, proof):
                            state="uploaded", size=64))
     files[API] = json.dumps(dict(tag_name="v" + APP_VERSION, draft=False, prerelease=False,
                                  assets=assets)).encode()
+    requested = []
 
     def response(url, timeout=12):
+        requested.append(url)
+        if url == release.url:
+            raise AssertionError("Unexpected full ZIP fallback")
+        if public:
+            return open_url(url, timeout=timeout)
         if url == delta_url:
             stream = delta.open("rb")
             stream.headers = {"Content-Length": str(delta.stat().st_size)}
@@ -78,34 +112,52 @@ def stage_delta(root, version, archive, digest, signature, proof):
         assert url in files, "Unexpected request or full ZIP fallback"
         return io.BytesIO(files[url])
 
-    with patch("core.updates._open", side_effect=response):
-        target = check_latest(version)
-        assert target and target.delta and target.delta.source == version
-        pending = download(target, root, threading.Event(), lambda *_: None)
+    with installed_client(root, version) as client:
+        open_url = client._open
+        with patch.object(client, "_open", side_effect=response):
+            target = client.check_latest(version)
+            assert target and target.version == APP_VERSION
+            if target.size is not None:
+                assert target.delta and target.delta.source == version
+            pending = client.download(target, root, threading.Event(), lambda *_: None)
+    assert requested.count(delta_url) == 1 and release.url not in requested
+    for url in (release.url + ".sha256", release.url + ".sig", delta_url + ".sig"):
+        assert requested.count(url) == 1
     assert pending.source == version and pending.signature == signature and pending.digest == digest
     assert pending.size == delta.stat().st_size < archive.stat().st_size
     assert file_hash(pending.stage / DELTA) == file_hash(delta)
     assert (pending.stage / DELTA_SIG).read_bytes() == proof
     assert not (pending.stage / ARCHIVE).exists()
-    print(f"Selected and verified {pending.size} delta bytes, no full ZIP request", flush=True)
+    source = "anonymous GitHub" if public else "signed build fixtures"
+    print(f"Selected and verified {pending.size} delta bytes, no full ZIP request ({source})", flush=True)
+    print(f"Delta SHA256 {file_hash(pending.stage / DELTA)}", flush=True)
     return pending.stage
 
 
-def close_and_verify(exe: Path) -> None:
-    """先取得原生进程句柄，再发出正常关闭请求，逐步检查结果和退出码。"""
-    from ctypes import wintypes as wt
-
+def find_window(exe: Path, version: str) -> tuple[int, int]:
     script = r"""
-    $app = @(Get-Process -Name RGB_Capture | Where-Object { $_.Path -eq $env:TEST_CAPTURE })
-    if ($app.Count -ne 1 -or $app[0].MainWindowTitle -ne $env:TEST_TITLE) { throw 'Missing updated window' }
+    $deadline = (Get-Date).AddSeconds(45)
+    do {
+        $app = @(Get-Process -Name RGB_Capture -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:TEST_CAPTURE })
+        if ($app.Count -eq 1 -and $app[0].MainWindowTitle -eq $env:TEST_TITLE) { break }
+        if ((Get-Date) -gt $deadline) { throw 'Missing expected application window' }
+        Start-Sleep -Milliseconds 250
+    } while ($true)
     Write-Output "$($app[0].Id) $($app[0].MainWindowHandle.ToInt64())"
     """
     result = subprocess.check_output(
-        ["pwsh", "-NoProfile", "-Command", script], text=True, timeout=20,
-        env=dict(os.environ, TEST_CAPTURE=str(exe), TEST_TITLE="RGB Capture " + APP_VERSION))
+        ["pwsh", "-NoProfile", "-Command", script], text=True, timeout=55,
+        env=dict(os.environ, TEST_CAPTURE=str(exe), TEST_TITLE="RGB Capture " + version))
     pid, hwnd = map(int, result.strip().split())
     assert pid and hwnd
-    print(f"Reopened RGB Capture {APP_VERSION}, pid={pid}, hwnd={hwnd}", flush=True)
+    print(f"Opened RGB Capture {version}, pid={pid}, hwnd={hwnd}", flush=True)
+    return pid, hwnd
+
+
+def close_and_verify(pid: int, hwnd: int) -> None:
+    """先取得原生进程句柄，再发出正常关闭请求，逐步检查结果和退出码。"""
+    from ctypes import wintypes as wt
+
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     user = ctypes.WinDLL("user32", use_last_error=True)
     kernel.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
@@ -132,7 +184,7 @@ def close_and_verify(exe: Path) -> None:
         kernel.CloseHandle(handle)
 
 
-def check(version: str, proof: bytes | None = None):
+def check(version: str, proof: bytes | None = None, *, public=False):
     if os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise RuntimeError("只允许在临时 Windows CI 环境运行")
     archive = Path(__file__).resolve().parents[1] / "release" / asset_name(APP_VERSION)
@@ -173,16 +225,37 @@ def check(version: str, proof: bytes | None = None):
         stage = new_stage(root)
         shutil.copyfile(archive, stage / ARCHIVE)
     else:
-        stage = stage_delta(root, version, archive, digest, signature, proof)
+        stage = stage_delta(root, version, archive, digest, signature, proof, public=public)
         if version_key(version) < version_key("3.0.1"):
             helper = work / "signed" / INTERNAL / HELPER
             print("Testing the new delta helper on a pre-3.0.1 installation", flush=True)
     shutil.copyfile(helper, stage / HELPER)
-    parent = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(4)"])
-    updater = subprocess.Popen([str(stage / HELPER), str(parent.pid), APP_VERSION, digest,
-                                signature.hex()], cwd=stage,
-                               env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
-    assert parent.wait(timeout=20) == 0
+    assert file_hash(stage / HELPER) == file_hash(helper)
+    native_delta = proof is not None and helper == root / INTERNAL / HELPER
+    if native_delta:
+        parent = subprocess.Popen([str(root / EXE)], cwd=root)
+    else:
+        parent = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(4)"])
+    try:
+        if native_delta:
+            pid, hwnd = find_window(root / EXE, version)
+            assert pid == parent.pid
+            print(f"Using {version} original {HELPER}, SHA256 {file_hash(helper)}", flush=True)
+        updater = subprocess.Popen([str(stage / HELPER), str(parent.pid), APP_VERSION, digest,
+                                    signature.hex()], cwd=stage,
+                                   env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
+        if native_delta:
+            time.sleep(3)
+            assert parent.poll() is None and updater.poll() is None
+            assert json.loads((root / INFO).read_bytes())["app_version"] == version
+            assert json.loads((root / MANIFEST).read_bytes()) == installed_files(root)
+            print("Old application is running, original files still intact", flush=True)
+            close_and_verify(pid, hwnd)
+        assert parent.wait(timeout=20) == 0
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=15)
     assert updater.wait(timeout=150) == 0
     print("Signed update completed and new application acknowledged startup", flush=True)
     # 给新窗口的定时清理留出时间，确认更新器退出后不会留下安装副本。
@@ -190,7 +263,7 @@ def check(version: str, proof: bytes | None = None):
         if not stage.exists():
             break
         time.sleep(.2)
-    close_and_verify(root / EXE)
+    close_and_verify(*find_window(root / EXE, APP_VERSION))
     assert not stage.exists(), f"更新临时文件未清理 {list(stage.iterdir())}"
     assert installed_files(root) == installed_files(work / "signed")
     assert (root / MANIFEST).read_bytes() == (work / "signed" / MANIFEST).read_bytes()
@@ -213,7 +286,13 @@ if __name__ == "__main__":
     if (not isinstance(proofs, dict) or {p.name for p in release_dir.glob("*.delta")} !=
             {delta_name(v, APP_VERSION) for v in proofs}):
         raise ValueError("请提供与本次所有增量包对应的公开签名")
-    for baseline_version in BASELINES:
-        check(baseline_version)
-    for baseline_version, proof_hex in proofs.items():
-        check(baseline_version, bytes.fromhex(proof_hex))
+    live = os.environ.get("PUBLIC_DELTA_BASE")
+    if live:
+        if live not in proofs or version_key(live) < version_key("3.0.1"):
+            raise ValueError("公网验收需要支持增量的已签名基准版")
+        check(live, bytes.fromhex(proofs[live]), public=True)
+    else:
+        for baseline_version in BASELINES:
+            check(baseline_version)
+        for baseline_version, proof_hex in proofs.items():
+            check(baseline_version, bytes.fromhex(proof_hex))

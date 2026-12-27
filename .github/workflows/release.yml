@@ -18,6 +18,10 @@ on:
         description: "Public signatures for all delta assets (JSON from sign_update.py)"
         type: string
         required: false
+      public_delta_base:
+        description: "After publication only, verify the live GitHub delta from this installed version"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -28,7 +32,7 @@ concurrency:
 
 jobs:
   build:
-    if: inputs.signed_run == ''
+    if: inputs.signed_run == '' && inputs.public_delta_base == ''
     name: Test and build Windows package
     runs-on: windows-latest
     timeout-minutes: 45
@@ -145,7 +149,7 @@ jobs:
 
   verify_upgrade:
     name: Verify signed Windows in-place upgrade
-    if: inputs.signed_run != ''
+    if: inputs.signed_run != '' || inputs.public_delta_base != ''
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -171,6 +175,7 @@ jobs:
         env:
           UPDATE_SIGNATURE: ${{ inputs.signature }}
           DELTA_SIGNATURES: ${{ inputs.delta_signatures }}
+          PUBLIC_DELTA_BASE: ${{ inputs.public_delta_base }}
         run: python scripts/check_windows_update.py
 
   release:

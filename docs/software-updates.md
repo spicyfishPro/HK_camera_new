@@ -26,17 +26,18 @@
 4. 在可信发行机器上用同一提交的代码和 Python 依赖运行离线签名。脚本同时检查增量目标摘要、版本和目标清单，生成 `.zip.sig` 及各 `.delta.sig`。发行私钥独立保存在源码树外，不交给 CI，不复用设备签发或设备身份密钥。
 
 ```sh
-python scripts/sign_update.py /path/to/RGB_Capture-v3.0.1-windows-x86_64.zip --key /private/path/update-ed25519.key
+python scripts/sign_update.py /path/to/RGB_Capture-v3.0.2-windows-x86_64.zip --key /private/path/update-ed25519.key
 ```
 
-5. 对同一提交再次运行工作流。`signed_run` 填原始构建的运行编号，`signature` 和 `delta_signatures` 分别填写脚本输出的十六进制公开签名和 JSON 对象。没有补丁时后者可填 `{}`。这一步只验收原始构建产物。
+5. 对同一提交再次运行工作流。`signed_run` 填原始构建的运行编号，`signature` 和 `delta_signatures` 分别填写脚本输出的十六进制公开签名和 JSON 对象。没有补丁时后者可填 `{}`。`public_delta_base` 留空。这一步用原始构建产物模拟待发布的附件响应。
 6. 验收通过后，将同一份 ZIP、`.zip.sha256`、`.zip.sig` 和各基准的 `.delta`、`.delta.sig` 一起发布到目标标签的正式版。发布前核对附件字节与验收产物一致。标签重建只会保留现有发行版或创建草稿。
+7. 发布后可在同一提交上沿用第 5 步的参数，另填 `public_delta_base`（例如 `3.0.1`）。Windows 会从 GitHub 匿名查询最新版并下载增量，核对内容与已验收的附件一致，若请求完整 ZIP 则测试失败。该检查只适用于最新正式版。
 
 本地制作指定基准的增量可使用以下命令。旧版 ZIP 旁需有对应的原始 `.zip.sig`。可重复指定 `--base`，输出与新版 ZIP 同目录，已存在的增量不会被覆盖。
 
 ```sh
-python scripts/build_deltas.py release/RGB_Capture-v3.0.1-windows-x86_64.zip \
-  --base previous/RGB_Capture-v3.0-windows-x86_64.zip
+python scripts/build_deltas.py release/RGB_Capture-v3.0.2-windows-x86_64.zip \
+  --base previous/RGB_Capture-v3.0.1-windows-x86_64.zip
 ```
 
 ## 验证范围
@@ -44,5 +45,5 @@ python scripts/build_deltas.py release/RGB_Capture-v3.0.1-windows-x86_64.zip \
 - 客户端通过 HTTPS 匿名查询固定仓库。只接受固定产品名、稳定数字版本和 Windows x86_64 平台的附件。请求中不包含照片、人员、设备标识或凭据。增量文件名包含本机版本和目标版本。
 - 完整包沿用 `core/update_package.py` 的 v1 签名。增量文件名示例为 `RGB_Capture-v3.0.2-windows-x86_64.from-v3.0.1.delta`。`core/update_delta.py` 的独立签名同时绑定来源版本、目标版本、平台、完整 ZIP 摘要和增量摘要。两种签名都使用发行公钥验证。
 - 增量包含完整目标清单、`delta.json` 和 `data.bin`。打包时按内容分块，客户端只从已核对的同名旧文件复制指定片段，其他字节顺序读取。下载端预先核对原安装并模拟还原变化文件。独立更新器等采集进程退出后再验签，在全新目录还原并校验每个目标文件。旧版独有的文件不会混入新版。核对完成前不替换任何程序项。
-- Windows 验收分别用 2.9、2.10 和 3.0 原版更新器测试完整包，再对每个增量测试签名、还原、重启和数据保留。由于 3.0 原更新器不认识增量，3.0 基准的额外增量验收使用新构建的独立更新器。3.0.1 及以后使用各基准自带的更新器。
+- Windows 验收分别用 2.9、2.10、3.0 和 3.0.1 原版更新器测试完整包，再对每个增量检查签名、还原、重启和数据保留。3.0 基准的额外增量验收使用新构建的独立更新器。对于 3.0.1 及以后版本，测试从已验签的旧版主程序加载更新模块，运行原版主程序及其自带的独立更新器，确认旧窗口退出前程序文件保持原样。
 - 保管好独立发行私钥的安全备份。轮换时先用原密钥签发携带新公钥的过渡版本。此签名用于应用内更新，不代替 Windows Authenticode。
