@@ -75,9 +75,11 @@ def _identity(service):
     if not machine:
         raise OSError("无法识别本机，请检查系统设置")
     # 用本机标识的摘要区分迁移来的登录钥匙串。标识和摘要都不发送给服务器。
-    return dict(kSecClass=_Ref.in_dll(_security(), "kSecClassGenericPassword").value,
-                kSecAttrService=service,
-                kSecAttrAccount=hashlib.sha256(b"RGB Capture v1:" + machine).hexdigest())
+    return {
+        "kSecClass": _Ref.in_dll(_security(), "kSecClassGenericPassword").value,
+        "kSecAttrService": service,
+        "kSecAttrAccount": hashlib.sha256(b"RGB Capture v1:" + machine).hexdigest(),
+    }
 
 
 def _check(status):

@@ -8,6 +8,7 @@ RGB Capture 3.0.2  |  Windows 64 位安装与开拍
    对应的 USB3/GigE 驱动和开发套件（含 Python 示例）。无需另装 Python。
    https://www.hikrobotics.com/cn/machinevision/service/download/?module=0
    先在 MVS 中确认能看到相机和实时图像，再关闭 MVS，避免相机被占用。
+   请选择 Mono8、Bayer 8 位、RGB8、BGR8 或 YUV422 格式，避免使用压缩或高位深格式。
    若本机仅装 Runtime，可能缺少 MvImport。请补装开发套件并重启软件。
    安装路径非默认时，可在 Windows 用户环境变量中设置绝对路径，再重启软件。
    RGB_CAPTURE_MVIMPORT 指向含 MvCameraControl_class.py 的 MvImport 目录，

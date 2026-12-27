@@ -32,7 +32,7 @@ jobs:
             python_arch: x64
             qt: windows
           - target: macos-arm64
-            runner: macos-15
+            runner: macos-26
             python_arch: arm64
             qt: offscreen
     env:

@@ -16,11 +16,12 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+from device_fixtures import LabDevice
+
 from core import file_commit, mac_system, paths, updates
 from core.capture_power import request_capture_power
 from core.device_credentials import system_vault
 from core.network import https_context
-from device_fixtures import LabDevice
 
 
 class MacUpdates(unittest.TestCase):
@@ -30,8 +31,8 @@ class MacUpdates(unittest.TestCase):
         self.data = {
             "tag_name": "v3.1.0", "prerelease": False, "draft": False,
             "assets": [
-                dict(name=item, state="uploaded", size=100,
-                     browser_download_url=f"{updates.WEB}/download/v3.1.0/{item}")
+                {"name": item, "state": "uploaded", "size": 100,
+                 "browser_download_url": f"{updates.WEB}/download/v3.1.0/{item}"}
                 for item in (name, name + ".sha256", "RGB_Capture-v3.1.0-windows-x86_64.zip")
             ],
         }
@@ -54,9 +55,9 @@ class MacUpdates(unittest.TestCase):
 
     def test_rejects_bad_urls_duplicates_and_previews(self):
         for bad in ({"size": 0}, {"state": "new"}, {"browser_download_url": "https://example.invalid/a"}):
-            with self.subTest(bad=bad), patch.dict(self.data["assets"][0], bad):
-                with self.assertRaises(updates.UpdateError):
-                    self.check()
+            with (self.subTest(bad=bad), patch.dict(self.data["assets"][0], bad),
+                  self.assertRaises(updates.UpdateError)):
+                self.check()
         for key in ("draft", "prerelease"):
             with patch.dict(self.data, {key: True}), self.assertRaises(updates.UpdateError):
                 self.check()

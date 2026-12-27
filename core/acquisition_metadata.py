@@ -86,12 +86,12 @@ class FrameMetadata:
         )
         return cls(
             received_at=datetime.now().astimezone().isoformat(timespec="milliseconds"),
-            width=int(info.nExtendWidth) or int(info.nWidth),
-            height=int(info.nExtendHeight) or int(info.nHeight),
+            width=int(getattr(info, "nExtendWidth", 0)) or int(info.nWidth),
+            height=int(getattr(info, "nExtendHeight", 0)) or int(info.nHeight),
             pixel_type_code=int(info.enPixelType),
             pixel_format=pixel_format_name(int(info.enPixelType)),
             frame_number=int(info.nFrameNum),
-            frame_length=int(info.nFrameLenEx) or int(info.nFrameLen),
+            frame_length=int(getattr(info, "nFrameLenEx", 0)) or int(info.nFrameLen),
             device_timestamp=(device_timestamp_value or None),
             host_timestamp=nonzero_int(info.nHostTimeStamp),
             exposure_time_us=exposure_time,

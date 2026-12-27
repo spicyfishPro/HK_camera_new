@@ -9,6 +9,7 @@ RGB Capture 3.0.2  |  Apple 芯片 Mac 安装与开拍
 确认显示 OK。用“访达”解压，将 RGB Capture.app 拖到“应用程序”后打开。
 该测试包使用本机临时签名，尚未经过 Apple 开发者 ID 签名和公证。如果系统拦截，请
 先点“完成”，核实包的来源和校验值，并联系管理员。无需关闭系统安全保护。
+Apple 说明见 https://support.apple.com/zh-cn/102445
 
 二、连接相机
 
@@ -19,6 +20,7 @@ https://www.hikrobotics.com/cn/machinevision/service/download/?module=0
 不需要复制 MvImport、Windows DLL 或拆出的 framework。遇到系统拦截
 MvCameraControl.framework 时，请点“完成”，核实并重新安装厂商原版软件。
 用 MVS 确认 USB3 或 GigE 相机能显示实时画面，退出 MVS 后再连接 RGB Capture。
+请选择 Mono8、Bayer 8 位、RGB8、BGR8 或 YUV422 格式，避免使用压缩或高位深格式。
 使用网口相机时，按系统提示允许访问本地网络。保存到移动硬盘时允许访问该卷。
 
 三、授权与数据

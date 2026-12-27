@@ -16,9 +16,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from core.build_info import APP_VERSION  # noqa: E402
-from core.updates import mac_asset_name  # noqa: E402
-from scripts.verify_license_bundle import verify_bundle  # noqa: E402
+from core.build_info import APP_VERSION
+from core.updates import mac_asset_name
+from scripts.verify_license_bundle import verify_bundle
 
 APP = "RGB Capture.app"
 EXE = Path("Contents/MacOS/RGB_Capture")
@@ -40,6 +40,9 @@ def check_files(app: Path):
 
 
 def verify(app: Path):
+    from macholib.mach_o import LC_BUILD_VERSION, LC_VERSION_MIN_MACOSX
+    from macholib.MachO import MachO
+
     check_files(app)
     with (app / "Contents/Info.plist").open("rb") as stream:
         info = plistlib.load(stream)
@@ -69,6 +72,8 @@ def verify(app: Path):
                     "--all-architectures", str(app)], check=True)
     # PyInstaller 应在构建时将通用库裁为单架构。逐项检查插件与原生扩展，避免混入 Intel 依赖。
     binaries = []
+    major, minor = map(int, info["LSMinimumSystemVersion"].split("."))
+    minimum = (major << 16) | (minor << 8)
     for file in app.rglob("*"):
         if file.is_symlink() or not file.is_file():
             continue
@@ -78,9 +83,19 @@ def verify(app: Path):
             binaries.append(file)
             if header != b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01":
                 raise ValueError(f"不是原生单架构 ARM64 文件 {file}")
+            for command, version, _ in MachO(str(file)).headers[0].commands:
+                if command.cmd == LC_BUILD_VERSION:
+                    required = version.minos
+                elif command.cmd == LC_VERSION_MIN_MACOSX:
+                    required = version.version
+                else:
+                    continue
+                if required > minimum:
+                    raise ValueError(f"{file} 要求 macOS {required >> 16}.{required >> 8 & 255}，"
+                                     f"高于标注的 {major}.{minor}")
     if app / EXE not in binaries or not any(p.name == "libqcocoa.dylib" for p in binaries):
         raise ValueError("找不到原生主程序或 Cocoa 插件")
-    print(f"Verified {len(binaries)} arm64 Mach-O files and bundle signature", flush=True)
+    print(f"Verified {len(binaries)} arm64 Mach-O files, macOS {major}.{minor} and bundle signature", flush=True)
 
 
 def package(app: Path, out: Path):

@@ -15,7 +15,7 @@ Copyright (C) 2026 RGB Capture contributors.
 本项目没有授予海康 SDK 例外，也没有声称能替 PyQt 或其他第三方授予例外。
 此声明针对包含它的版本，不追溯更改旧标签或历史快照的许可。
 
-**2.8 的源码快照和 Windows 分发包均排除海康 SDK，包括 Python 示例和原生运行库。**
+**3.0.2 两端构建均排除海康 SDK，包括 Python 示例、DLL 和 macOS Framework。**
 海康安装包协议限制分发和组合使用，尚未发现适用于 Python 绑定的许可例外；
 GPL 版 PyQt6 与专有 SDK 的组合分发也需要解决。
 完整证据见 [海康 SDK 核验](docs/licensing/HIKROBOT.md)。添加 GPL 文本不等于这些问题已获授权。
@@ -37,6 +37,7 @@ GPL 版 PyQt6 与专有 SDK 的组合分发也需要解决。
 | zxing-cpp 3.0.0 | [ZXing-C++](https://github.com/zxing-cpp/zxing-cpp)、[Python 包](https://pypi.org/project/zxing-cpp/3.0.0/) | Apache-2.0。随包收集该版本的 LICENSE，用于预览识别和快门核对 |
 | cryptography 48.0.1 | Python 包 `cryptography` | 设备签名和验签。随包收集其全部许可文件 |
 | cffi 2.1.1、pycparser 3.12 | Python 包 `cffi`、`pycparser` | 随包收集对应版本的许可文件 |
+| truststore 0.10.5 | [PyPI](https://pypi.org/project/truststore/0.10.5/) | MIT，仅用于 macOS 端的系统证书验证，随包收集许可文件 |
 | PyInstaller 6.20.0 | [上游](https://github.com/pyinstaller/pyinstaller/tree/v6.20.0)、[许可说明](https://pyinstaller.org/en/stable/license.html) | GPL-2.0-or-later，附 bootloader/loader/runtime hook 例外；例外不改变打包应用自身及其依赖的授权 |
 | pyinstaller-hooks-contrib | [上游](https://github.com/pyinstaller/pyinstaller-hooks-contrib) | 标准 hooks 为 GPL-2.0-or-later，runtime hooks 为 Apache-2.0；保留完整原始许可，实际版本见清单 |
 
@@ -55,6 +56,8 @@ OpenCV 的 `LICENSE.txt` 仅是 wheel 打包层 MIT，不能替代
 这可以避免把 macOS 的 OpenCV/NumPy 附带库误写成 Windows 包的依赖。
 
 ## 交付位置与复核
+
+Apple 芯片 Mac 的应用包内，以下文件的对应根目录为 `RGB Capture.app/Contents/Resources/`。原生依赖和版本按当前平台独立收集。
 
 Windows onedir 包中，`_internal/LICENSE`、`_internal/THIRD_PARTY_NOTICES.md` 和
 `_internal/licenses/` 随程序交付；SDK 核验位于 `_internal/docs/licensing/HIKROBOT.md`。

@@ -1,13 +1,13 @@
 """从软件已有的麦穗取景框图标生成 macOS 的普通和 Retina 图标。"""
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 from PyQt6.QtGui import QImage, QPainter
 from PyQt6.QtSvg import QSvgRenderer
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ui.controls import _GLYPHS  # noqa: E402
+from ui.controls import _GLYPHS
 
 
 def render(output: Path):

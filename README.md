@@ -1,24 +1,28 @@
 # RGB Capture
 
-面向海康工业相机的 Windows 图像采集软件。应用使用 Python 3.12、PyQt6、OpenCV 和 PyInstaller，拍摄电脑需自行安装海康 MVS 开发套件、Python 示例、64 位运行库与相机驱动。未装相机组件时也能启动并申请设备授权。
+RGB Capture 3.0.2 用于海康工业相机的麦穗与籽粒采集。Windows 和 Apple 芯片 Mac 共用一套拍摄、质检、重拍、授权和进度同步流程。未装相机组件时也能启动并申请设备授权。
 
-**[下载 Windows 64 位正式版](https://github.com/spicyfishPro/HK_camera_new/releases/latest)** · [逐台安装与开拍说明](docs/INSTALL.txt)
+| 电脑 | 程序和说明 | 拍照前安装 |
+| --- | --- | --- |
+| Windows 10/11 x86_64 | [正式版](https://github.com/spicyfishPro/HK_camera_new/releases/latest) · [安装说明](docs/INSTALL.txt) | 海康 MVS 64 位运行库、驱动和含 Python 示例的开发套件 |
+| M 系列芯片 Mac，macOS 14 及以上 | [双平台测试构建](https://github.com/spicyfishPro/HK_camera_new/actions/workflows/ci.yml) · [安装说明](docs/INSTALL-macOS.txt) | 支持 Apple 芯片的海康 MVS 5.0 macOS 版，使用 USB3 或 GigE 相机 |
 
-从 Release 下载带 windows-x86_64 的 ZIP，完整解压后运行 RGB_Capture.exe。海康组件仅从本机指定的安装路径加载。自定义路径、授权、照片备份和升级步骤见安装说明。
+Windows 请完整解压后运行 `RGB_Capture.exe`。Mac 请在通过的构建中下载 `RGB_Capture-macos-arm64`，解开外层附件，按说明核对内层 ZIP 和 SHA-256，再将 `RGB Capture.app` 放入“应用程序”。Mac 测试包为临时签名，未做 Apple Developer ID 签名和公证。原有 v3.0.2 Windows 发行附件保持不变。
 
 ## 现场使用
 
-- **连续采集防睡眠（3.0.2）**　麦穗、籽粒连续采集期间，软件请求 Windows 保持电脑唤醒，防止因长时间未操作而自动调暗或关闭屏幕。启动后自动采集同样生效。停止采集、断开相机或退出时自动撤销，无需修改电源计划。仅连接相机和单次采集不启用。
+- **连续采集防睡眠（3.0.2）**　麦穗、籽粒连续采集期间，软件向系统请求保持电脑唤醒，防止因长时间未操作而自动调暗或关闭屏幕。启动后自动采集同样生效。停止采集、断开相机或退出时自动撤销，无需修改电源计划。仅连接相机和单次采集不启用。
 
-- **外观切换**　点击「外观」或按 Alt+T，在经典、现代浅色和现代深色之间切换。默认使用现代浅色。经典版沿用 2.10 的操作布局，选择会保存在本机。
+- **外观切换**　点击「外观」或按 Alt+T（Mac 为 Option+T），在经典、现代浅色和现代深色之间切换。默认使用现代浅色。经典版沿用 2.10 的操作布局，选择会保存在本机。
 
 - **新电脑联网申请**。在「设备授权」点「联网申请」，把本机显示的 8 位核对码告诉管理员。管理员核对并批准后，软件自动领取，无需交换文件。已授权的电脑升级后继续使用原授权。
 
 - 两个页面的新材料默认保存 PNG。续拍时沿用该行首次拍摄的格式，下一份恢复用户选择。
 - 已连接的相机会跟着当前采集页走。切页会等待在途取帧结束，保留真实相机参数并恢复原先的预览状态。各页独立保留保存目录、校正和进度。二维码模式需要重新识别挂牌。
-- **从 2.7 或 2.8 升级需手动安装一次**。先关闭软件，备份原目录。只换入新版 RGB_Capture.exe、_internal 整个程序文件夹及 INSTALL.txt。保留原位置的其他文件和照片，继续使用原 Windows 账号。
-- 从 2.9 开始，右下角可检查更新。启动后及每 12 小时在后台检查 GitHub 正式版，可关闭自动检查。用户确认下载和安装，签名验证通过且采集空闲后，重启完成更新。
-- **3.0.1 起优先增量更新**。已安装 2.9、2.10 或 3.0 的电脑首次升级仍需下载一次完整 ZIP。以后如有匹配的增量，软件会显示预计下载量，复用本机未变的文件和程序片段。无法使用增量时会改用完整包，可随时取消。新电脑仍下载完整 ZIP。详见[更新说明](docs/software-updates.md)。
+- **Windows 从 2.7 或 2.8 升级需手动安装一次**。先关闭软件，备份原目录。只换入新版 RGB_Capture.exe、_internal 整个程序文件夹及 INSTALL.txt。保留原位置的其他文件和照片，继续使用原 Windows 账号。
+- **Mac 更新**　发现有 Apple 芯片安装包和校验文件的新版后，点击「打开 Mac 下载页」。核对下载的完整包，等照片保存结束后退出并替换应用。照片、校正、日志、授权和队列独立保存。
+- Windows 从 2.9 开始，右下角可检查更新。启动后及每 12 小时在后台检查 GitHub 正式版，可关闭自动检查。用户确认下载和安装，签名验证通过且采集空闲后，重启完成更新。
+- **Windows 3.0.1 起优先增量更新**。已安装 2.9、2.10 或 3.0 的电脑首次升级仍需下载一次完整 ZIP。以后如有匹配的增量，软件会显示预计下载量，复用本机未变的文件和程序片段。无法使用增量时会改用完整包，可随时取消。新电脑仍下载完整 ZIP。详见[更新说明](docs/software-updates.md)。
 
 ## 单张重拍与采样 Rep 数
 
@@ -40,30 +44,33 @@
 本版需要配套的种质资源管理平台。每台拍照电脑单独授权，默认 90 天，上限 3650 天。姓名只登记照片归属。管理员和学生的网站登录都在平台中进行，拍照端无需学生证件信息、验证码或个人密钥。
 
 1. 首次联网申请时，管理员在内网「拍照设备授权」点「刷新申请」，按核对码前 4 位找到工位，输入后 4 位并批准。请勿仅凭电脑名称批准。离线时仍可「导出申请」，交给管理员签发后核对并导入授权文件与验签公钥。
-2. 默认使用「联网查询」。需要离线时，提前把管理员导出的 `field-tags*.sqlite3` 放到 `RGB_Capture.exe` 旁边，选「本地库」。多份库请手动指定并核对导出时间。
+2. 默认使用「联网查询」。需要离线时，提前把管理员导出的 `field-tags*.sqlite3` 放到默认目录，选「本地库」。Windows 使用 `RGB_Capture.exe` 所在目录，Mac 使用 `~/Library/Application Support/RGB Capture/`。多份库请手动指定并核对导出时间。
 3. 输入完整姓名并点「登记」。同名时核对入学年和拍摄编号。切换拍摄人时先结束或重置当前行。选择麦穗或籽粒。两种挂牌输入方式都支持联网或本地库。
 4. 断网时记录留在本机。恢复联网后，软件用本机有效授权按每张照片的原登记人自动补传记录，照片留在本地。使用本地库时扫码和手输仍只查该库。
 
-旧版个人密钥队列保留原归属，在「设备授权」中单独补传。设备凭据受 Windows 账号保护，复制安装包、授权文件或挂牌库不能把授权移给另一台电脑。详见[拍摄、续期和补传](docs/capture-progress.md)。
+旧版个人密钥队列保留原归属，在「设备授权」中单独补传。设备凭据由 Windows DPAPI 或 Mac 登录钥匙串保护，复制安装包、授权文件或挂牌库不能把授权移给另一台电脑。详见[拍摄、续期和补传](docs/capture-progress.md)。
 
 ## 许可证与公开分发状态
 
 本项目原创代码采用 [GPL-3.0-only](LICENSE)。海康绑定、BRISQUE 模型和依赖保留各自
 授权，完整来源、许可及二进制交付说明见 [第三方声明](THIRD_PARTY_NOTICES.md)。
-3.0 标签的源码快照与 Windows 包均不含海康 Python 绑定及 DLL。用户需另行安装官方 MVS。
+两端安装包均排除厂商 Python 示例、DLL 和 Framework。用户需另行安装官方 MVS。
 此版本的发布不授予 SDK 的再分发权，也不改变旧提交的授权状况。
 详见 [海康 SDK 授权核验](docs/licensing/HIKROBOT.md)。
 
 ## 自动测试
 
-每次推送和 Pull Request 都会在 GitHub Actions 的 Windows Runner 上执行：
+每次分支推送、拉取请求或手动运行 [CI](.github/workflows/ci.yml)，都会从同一提交并行测试与构建两端。每端单独检查处理器架构、依赖、单元测试、界面布局、许可、打包和解压后启动，失败互不取消。开发环境使用原生 64 位 Python 3.12。
 
-```powershell
-python -m compileall -q core ui tests scripts
+```sh
+python -m pip install --only-binary=:all: -r requirements.txt
+python -m pip check
+python -m compileall -q main.py core ui tests scripts
 python -m unittest discover -s tests -v
+python scripts/check_ui.py
 ```
 
-这些测试覆盖纯逻辑和无相机 UI 行为，不代替真实 Windows 设备、MVS DLL、相机取流及保存性能验收。
+Mac 平台测试通过 clang 编译测试库，核对设备枚举、参数、像素、取帧、释放和异常恢复。临时 GitHub Mac 还验证钥匙串写入、授权和重新读取。在已安装 MVS 的 Mac 上可用 `python scripts/check_mvs_abi.py` 对照本机头文件和 ARM64 导出符号，不加载框架。自动测试不能代替现场接机、网络权限、移动盘和长期取流验收。
 
 ## 2.5 逐田间行采集
 
@@ -73,20 +80,24 @@ python -m unittest discover -s tests -v
 
 构建时排除厂商 SDK，并在独立目录解压 ZIP，验证无相机环境下可以启动和退出。
 
-应用版本定义在 `core/build_info.py` 的 `APP_VERSION`。版本标签与应用版本应一致。
+应用版本定义在 `core/build_info.py` 的 `APP_VERSION`。版本标签与应用版本应一致。更新版本时一并更新两份安装说明、变更记录和兼容性测试。
 
-`Build and release` 工作流会在 Windows Runner 上重新运行测试，随后使用 `build.spec` 生成 onedir 包，另打包独立更新器。正式发行版有以下附件
+[Build and release](.github/workflows/release.yml) 的常规构建复用双平台 CI。Windows 生成 onedir 程序、独立更新器和适用的增量。Mac 生成 arm64 应用、完整 ZIP 和 SHA-256。只有两个构建都通过，标签任务才会准备草稿。两端的文件名分别为
 
-- `RGB_Capture-v<版本>-windows-x86_64.zip`
-- 对应的 `.zip.sha256` 校验文件与 `.zip.sig` 发行签名
+- Mac 使用 `RGB_Capture-v<版本>-macos-arm64.zip` 和对应的 `.zip.sha256`。
+- Windows 使用 `RGB_Capture-v<版本>-windows-x86_64.zip` 和对应的 `.zip.sha256`，发布时另附 `.zip.sig` 发行签名。
 - 可选的 `RGB_Capture-v<新版>-windows-x86_64.from-v<旧版>.delta` 与对应的 `.delta.sig`。工作流为最近最多三个匹配的正式版分别生成直达新版的增量。
 
 手动运行工作流会上传短期构建产物。标签构建只创建草稿，已有发行版不会被标签重建覆盖。在受信任的发行机器上完成[离线签名及更新验收](docs/software-updates.md)后发布。
 
-解压 ZIP 后运行 `RGB_Capture.exe`。拍摄前按 [安装说明](docs/INSTALL.txt) 安装相机组件。
+在 Apple 芯片 Mac 上，可在干净的源码目录和虚拟环境中复现 Mac 构建。使用 Xcode 命令行工具，保留应用包内的符号链接。
 
-安装包的 `_internal/licenses/` 包含许可原文和实际依赖版本清单，
-`_internal/THIRD_PARTY_NOTICES.md` 包含来源及适用范围。必要许可缺失时构建会失败。
+```sh
+python -m PyInstaller build.spec --noconfirm --clean --distpath dist --workpath build_tmp
+python scripts/package_macos.py "dist/RGB Capture.app" release
+```
+
+Windows 的 `_internal/` 和 Mac 的 `RGB Capture.app/Contents/Resources/` 中都有 `licenses/`、`THIRD_PARTY_NOTICES.md` 和海康 SDK 说明。必要许可缺失时构建会失败。
 
 ## 连续快拍与照片预览（2.2）
 
@@ -126,14 +137,14 @@ FFC 工作区/参考及实际编码缓冲字节数，供长期快拍核对。队
 依赖 contrib 的 `cv2.quality`。已有开发环境升级前可先卸载旧 `opencv-python`，
 再按 `requirements.txt` 安装。
 
-## Windows 相机性能验收
+## 真实相机性能验收
 
 使用 5120×5120、PNG 压缩级别 1、180°、连续采集、本地 SSD，关闭 FFC 和
 “同时存原图”。先预热 5 张，再以 0.5 秒间隔拍 8 张，重复 5 组。队列未满时，
 点击到允许下一张的 P95 目标为 0.5 秒；后台文件保存耗时单独统计。
 继续快拍至少两分钟，检查队列满提示、所有文件与 Rep/视角一致、无静默丢图，
-并用任务管理器确认内存不随拍摄数量持续增长。再分别测试 FFC、原图、磁盘满、
-断开相机和退出等待。0.5 秒目标需要真实 Windows 相机验证，CI 不作此结论。
+并用任务管理器或 Mac 活动监视器确认内存不随拍摄数量持续增长。再分别测试 FFC、原图、磁盘满、
+断开相机和退出等待。两个平台均需用真实相机验证 0.5 秒目标，CI 不作此结论。
 
 日志中 `capture ready` 是主线程实际恢复抓拍的计时，`capture perf` 是后台
 完成后的分阶段计时，原 `capture_log.csv` 列结构保持不变。可只读汇总：
@@ -142,7 +153,5 @@ FFC 工作区/参考及实际编码缓冲字节数，供长期快拍核对。队
 python scripts/summarize_capture_performance.py logs/2026-10-08.log
 ```
 
-界面回归使用相机替身覆盖 1000×600、1366×768、1600×900 与 125%/150% 的 Qt
-缩放；交付前仍需在目标 Windows 电脑检查显示缩放和真实取流。
-Windows CI 同时上传 `capture-ui-preview` 截图附件，图像为明确标记的测试画面。
+界面回归覆盖 1000×600、1366×768 和 1600×900。Windows 检查 100%、125%、150% 缩放，Mac 检查 1× 和 2×。CI 上传 `capture-ui-preview-windows-x86_64` 和 `capture-ui-preview-macos-arm64` 截图附件，使用明确标记的测试画面。
 也可以运行 `python scripts/render_capture_ui.py --output <截图目录>` 复现布局检查。

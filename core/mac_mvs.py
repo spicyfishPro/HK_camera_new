@@ -115,7 +115,9 @@ def _bind(lib):
     method("GetOptimalPacketSize", _Handle, result=c.c_int)
     for name in ("CloseDevice", "DestroyHandle", "StartGrabbing", "StopGrabbing", "ClearImageBuffer"):
         method(name, _Handle)
-    method("SetGrabStrategy", _Handle, _U32)
+    # 部分版本未公开最新帧策略。相机层会回退到逐帧取流，保持采集可用。
+    if hasattr(lib, "MV_CC_SetGrabStrategy"):
+        method("SetGrabStrategy", _Handle, _U32)
     method("GetImageBuffer", _Handle, c.POINTER(MV_FRAME_OUT), _U32)
     method("FreeImageBuffer", _Handle, c.POINTER(MV_FRAME_OUT))
     for key, read, write in (

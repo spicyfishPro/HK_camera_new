@@ -159,6 +159,23 @@ class CameraHandoffTests(unittest.TestCase):
         self.assertGreaterEqual(active, idle + 2)
         self.assertEqual(stopped, idle)
 
+    @unittest.skipUnless(sys.platform == "darwin", "需要 macOS IOKit")
+    def test_mac_sleep_requests_follow_the_active_camera(self):
+        def requests():
+            listing = subprocess.check_output(["/usr/bin/pmset", "-g", "assertions"], timeout=10)
+            return sum(b"RGB Capture streaming" in line and f"pid {os.getpid()}(".encode() in line
+                       for line in listing.splitlines())
+
+        idle = requests()
+        self.a.btn_stream.click()
+        self.assertTrue(pump(lambda: self.a._latest_preview_bgr is not None))
+        self.assertTrue(pump(lambda: requests() == idle + 2))
+        self.win.tabs.setCurrentWidget(self.b)
+        self.assertTrue(pump(lambda: self.b._latest_preview_bgr is not None))
+        self.assertTrue(pump(lambda: requests() == idle + 2))
+        self.b.btn_disconnect.click()
+        self.assertTrue(pump(lambda: requests() == idle))
+
     def test_stream_restarts_with_destination_calibration_and_no_stale_preview(self):
         self.a.start_streaming()
         self.assertTrue(pump(lambda: self.a._latest_preview_bgr is not None))

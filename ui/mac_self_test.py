@@ -15,12 +15,14 @@ from PyQt6.QtWidgets import QApplication
 
 from core.build_info import APP_VERSION, get_build_info
 from core.camera import CameraError, init_sdk
+from core.field_tag_lookup import detect_field_tag_qr
 from core.file_commit import commit_new_file
 from core.mac_mvs import FRAMEWORK
 from core.network import https_context
 from core.paths import ROOT_USER
 from core.progress_sync import SyncService
 from core.quality import BRISQUEScorer
+
 from .main_window import MainWindow
 
 
@@ -43,6 +45,12 @@ def run() -> int:
     with tempfile.TemporaryDirectory(prefix="RGB Capture 自检 ") as temp:
         root = Path(temp)
         frame = np.random.default_rng(302).integers(0, 256, (384, 512, 3), dtype=np.uint8)
+        code = "P302TEST"
+        qr = cv2.QRCodeEncoder_create().encode(code)
+        qr = cv2.resize(np.pad(qr, 6, constant_values=255), None, fx=8, fy=8,
+                        interpolation=cv2.INTER_NEAREST)
+        if detect_field_tag_qr(cv2.cvtColor(qr, cv2.COLOR_GRAY2BGR)).code != code:
+            raise RuntimeError("二维码自检失败")
         staged = root / "待写入.png"
         saved = root / "试拍_行1_Rep1_front.png"
         ok, buf = cv2.imencode(".png", frame)

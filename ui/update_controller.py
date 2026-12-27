@@ -67,7 +67,7 @@ class UpdateController(QObject):
         self.macos = sys.platform == "darwin"
         self.available = (sys.platform == "win32" and getattr(sys, "frozen", False)
                           and ROOT_USER.joinpath(EXE).is_file())
-        self.settings = QSettings("Wheat", "RGB_Capture")
+        self.settings = window._preferences if window._preferences is not None else QSettings("Wheat", "RGB_Capture")
         self.button = QPushButton("检查更新")
         self.button.setProperty("role", "link")
         self.button.setFocusPolicy(Qt.FocusPolicy.NoFocus)

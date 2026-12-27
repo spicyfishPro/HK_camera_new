@@ -449,16 +449,29 @@ class HikCamera:
         import cv2
 
         info = frame.stFrameInfo
-        w = info.nExtendWidth or info.nWidth
-        h = info.nExtendHeight or info.nHeight
+        w = getattr(info, "nExtendWidth", 0) or info.nWidth
+        h = getattr(info, "nExtendHeight", 0) or info.nHeight
         pix = info.enPixelType
-        n_bytes = info.nFrameLenEx or info.nFrameLen
-        if not w or not h or not n_bytes or n_bytes > 1024**3:
+        n_bytes = getattr(info, "nFrameLenEx", 0) or info.nFrameLen
+        if pix in (PixelType_Gvsp_RGB8_Packed, PixelType_Gvsp_BGR8_Packed):
+            stride = 3
+        elif pix in (PixelType_Gvsp_YUV422_Packed, PixelType_Gvsp_YUV422_YUYV_Packed):
+            if w % 2:
+                raise CameraError("YUV422 图像宽度必须是偶数", 0x80000005)
+            stride = 2
+        elif pix in (PixelType_Gvsp_Mono8, PixelType_Gvsp_BayerBG8, PixelType_Gvsp_BayerRG8,
+                     PixelType_Gvsp_BayerGB8, PixelType_Gvsp_BayerGR8):
+            stride = 1
+        else:
+            # 不把 10/12 位或压缩帧误保存为尺寸和颜色错误的灰度图。
+            raise CameraError(f"不支持的像素格式 {_pixel_format_name(pix)}，请在 MVS 选择 8 位格式", 0x80000002)
+        required = w * h * stride
+        if not frame.pBufAddr or not required or not required <= n_bytes <= 1024**3:
             raise CameraError("无效的图像尺寸或数据长度", 0x80000005)
 
-        buf = (ctypes.c_ubyte * n_bytes)()
-        ctypes.memmove(buf, frame.pBufAddr, n_bytes)
-        raw = np.frombuffer(buf, dtype=np.uint8)
+        # 只读取有效像素，略过帧尾的 Chunk 数据。cv2 转换或 BGR.copy() 必须在归还帧前完成。
+        buf = ctypes.cast(frame.pBufAddr, POINTER(ctypes.c_ubyte))
+        raw = np.ctypeslib.as_array(buf, shape=(required,))
 
         if pix == PixelType_Gvsp_Mono8:
             img = raw.reshape(h, w)
@@ -483,17 +496,13 @@ class HikCamera:
             return raw.reshape(h, w, 3).copy()
         if pix == PixelType_Gvsp_YUV422_Packed:
             return cv2.cvtColor(raw.reshape(h, w, 2), cv2.COLOR_YUV2BGR_UYVY)
-        if pix == PixelType_Gvsp_YUV422_YUYV_Packed:
-            return cv2.cvtColor(raw.reshape(h, w, 2), cv2.COLOR_YUV2BGR_YUYV)
-        # 不识别 → 灰度兜底
-        log.warning("未识别像素格式 %s,按灰度处理", _pixel_format_name(pix))
-        return cv2.cvtColor(raw.reshape(h, -1), cv2.COLOR_GRAY2BGR)
+        return cv2.cvtColor(raw.reshape(h, w, 2), cv2.COLOR_YUV2BGR_YUYV)
 
     # ---------------- 保存 ----------------
 
     def save_frame_to_file(self, frame: "MV_FRAME_OUT", path: str | Path,
                             quality: int = 95) -> None:
-        """用 SDK 内置接口把帧存为图片,根据扩展名选格式。"""
+        """根据扩展名保存。Mac 和 Windows 非 ASCII 路径使用 OpenCV。"""
         if self._cam is None:
             raise CameraError("保存图像", -1)
         path = Path(path)
