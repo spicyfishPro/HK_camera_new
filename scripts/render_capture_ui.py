@@ -31,7 +31,25 @@ from test_acquisition_metadata import sample_metadata  # noqa: E402
 from core.capture_pipeline import CaptureEvent  # noqa: E402
 from core.spike_workflow import StepStatus  # noqa: E402
 from ui.style import build_palette, QSS  # noqa: E402
+from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtWidgets import QScrollArea  # noqa: E402
+
+
+def prepare_window(window):
+    # 两端的窗口管理器都可能把顶层窗口压到运行器的可用屏幕大小。保留原生字体与缩放，
+    # 只让截图窗口不映射到桌面。打包后由两端各自的启停测试实际显示主窗口。
+    window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+
+
+def save_layout(window, target, width, height):
+    pixmap = window.grab()
+    actual = pixmap.deviceIndependentSize()
+    # Windows 分数缩放可能带来小于 1 个逻辑像素的舍入误差。
+    if (abs(actual.width() - width) >= 1 or abs(actual.height() - height) >= 1):
+        raise RuntimeError(f"截图尺寸错误 {target.name}: {actual.width()} × {actual.height()}")
+    if not pixmap.save(str(target)):
+        raise RuntimeError(f"无法输出截图: {target}")
+    print(f"{target} ({pixmap.width()} × {pixmap.height()})")
 
 
 def settle(app):
@@ -79,6 +97,7 @@ def render(output: Path):
         with patch("ui.capture_widget.BRISQUEScorer", return_value=_FakeScorer()), \
                 patch("ui.main_window.ROOT_USER", folder):
             window = MainWindow(reporter=SyncService(folder / "queue", start=False, device=lab.client))
+        prepare_window(window)
         window._cancel_auto_connect()
         window.tag_source.registration.name.setText("张三")
         window.tag_source.registration.submit()
@@ -167,9 +186,7 @@ def render(output: Path):
             settle(app)
             check_control_width(tab)
             target = output / f"capture-{width}x{height}-scale{scale}.png"
-            if not window.grab().save(str(target)):
-                raise RuntimeError(f"无法输出截图: {target}")
-            print(target)
+            save_layout(window, target, width, height)
         tab.gallery.viewer.open_entry(tab.gallery.model.entries[3])
         settle(app)
         window.wheat_tab.gallery.viewer.grab().save(
@@ -196,6 +213,7 @@ def render_offline(app, output):
         with patch("ui.capture_widget.BRISQUEScorer", return_value=_FakeScorer()), \
                 patch("ui.main_window.ROOT_USER", folder):
             window = MainWindow(reporter=SyncService(folder / 'queue', start=False, device=LabDevice().client))
+        prepare_window(window)
         preview = QTimer(window)
         try:
             window.resize(1000, 600)
@@ -248,8 +266,7 @@ def render_offline(app, output):
                     raise RuntimeError("挂牌查询栏与采集页签重叠或裁切")
                 scale = os.environ.get("QT_SCALE_FACTOR", "1")
                 target = output / f"offline-{width}x{height}-scale{scale}.png"
-                if not window.grab().save(str(target)):
-                    raise RuntimeError(f"无法输出截图: {target}")
+                save_layout(window, target, width, height)
 
             def snap_state(name, code, ready):
                 settle(app)

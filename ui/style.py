@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import sys
 
 from PyQt6.QtGui import QColor, QPalette
 
@@ -123,9 +124,14 @@ def build_palette(colors=LIGHT) -> QPalette:
     return palette
 
 
+def font_families(default: str) -> str:
+    """优先使用平台现有的中文字体，避免 Cocoa 解析缺失的 Windows 字体别名。"""
+    return '"PingFang SC", "Helvetica Neue", sans-serif' if sys.platform == "darwin" else default
+
+
 _TEMPLATE = """
 * {
-    font-family: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", sans-serif;
+    font-family: @fontFamilies;
     font-size: 14px;
     color: @ink;
     selection-background-color: @primary;
@@ -277,6 +283,9 @@ QToolTip { color: @paper; background: @ink; padding: 6px 9px; border: none; }
 """
 
 
+_TEMPLATE = _TEMPLATE.replace(
+    "@fontFamilies", font_families('"Microsoft YaHei UI", "PingFang SC", "Segoe UI", sans-serif')
+)
 QSS = _render(_TEMPLATE, LIGHT)
 DARK_QSS = _render(_TEMPLATE, DARK)
 

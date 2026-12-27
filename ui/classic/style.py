@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from PyQt6.QtGui import QColor, QPalette
 
+from ..style import font_families
+
 
 # ---- 调色板 -------------------------------------------------------------
 
@@ -53,7 +55,7 @@ def build_dark_palette() -> QPalette:
 
 DARK_QSS = """
 * {
-    font-family: "Microsoft YaHei UI", "Segoe UI", "Helvetica Neue", sans-serif;
+    font-family: @fontFamilies;
     font-size: 12px;
 }
 
@@ -170,4 +172,4 @@ QToolTip {
     border: 1px solid #4a4a4a;
     padding: 4px 8px;
 }
-"""
+""".replace("@fontFamilies", font_families('"Microsoft YaHei UI", "Segoe UI", "Helvetica Neue", sans-serif'))
