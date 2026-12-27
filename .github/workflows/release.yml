@@ -14,6 +14,10 @@ on:
         description: "Public detached release signature in hex for the verification job"
         type: string
         required: false
+      delta_signatures:
+        description: "Public signatures for all delta assets (JSON from sign_update.py)"
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -104,6 +108,8 @@ jobs:
           $archiveName = "RGB_Capture-v$version-windows-x86_64.zip"
           python scripts/package_windows.py dist/RGB_Capture release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/build_deltas.py "release/$archiveName" --recent
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "archive_name=$archiveName" >> $env:GITHUB_OUTPUT
 
       - name: Check packaged Windows start and shutdown without a camera
@@ -141,7 +147,7 @@ jobs:
     name: Verify signed Windows in-place upgrade
     if: inputs.signed_run != ''
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       actions: read
       contents: read
@@ -161,9 +167,10 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.signed_run }}
       - run: python -m pip install -r requirements.txt
-      - name: Verify signed upgrade from the official 2.9 and 2.10 releases and check preservation
+      - name: Verify legacy ZIP upgrades and every signed delta, including data preservation
         env:
           UPDATE_SIGNATURE: ${{ inputs.signature }}
+          DELTA_SIGNATURES: ${{ inputs.delta_signatures }}
         run: python scripts/check_windows_update.py
 
   release:

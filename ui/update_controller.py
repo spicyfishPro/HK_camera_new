@@ -19,6 +19,22 @@ from core.updates import Cancelled, Download, Release, check_latest, download
 log = logging.getLogger(__name__)
 
 
+def _size(value):
+    return f"{value / 1_000_000:.2f} MB" if value >= 1_000_000 else f"{max(1, round(value / 1000))} KB"
+
+
+def _offer(release):
+    if release.delta and release.delta.size and release.size:
+        # 向下取整，非空补丁不会被显示为节省 100%。
+        saved = (release.size - release.delta.size) * 100 // release.size
+        saving = f"，节省约 {saved}%" if saved else ""
+        return (f"增量更新 {_size(release.delta.size)}{saving}。\n"
+                f"增量不可用时将下载完整包（{_size(release.size)}）。")
+    if release.size:
+        return f"本次需下载完整包（{_size(release.size)}）。"
+    return "将优先尝试增量更新，无法使用时下载完整包。"
+
+
 def install_blocked(window) -> str:
     if window.reporter.failed_local:
         return "本地统计队列写入失败，请检查磁盘并重试同步"
@@ -40,6 +56,7 @@ def install_blocked(window) -> str:
 class UpdateController(QObject):
     completed = pyqtSignal(object)
     progress = pyqtSignal(int, int)
+    transfer = pyqtSignal(str)
 
     def __init__(self, window):
         super().__init__(window)
@@ -57,7 +74,9 @@ class UpdateController(QObject):
         self.cancel = threading.Event()
         self.release = self.package = self.install = None
         self.completed.connect(self._finished)
+        self.transfer.connect(self._show_transfer)
         self.progress.connect(self._show_progress)
+        self.transfer_text = ""
         self._build_dialog()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._auto)
@@ -87,8 +106,8 @@ class UpdateController(QObject):
         self.auto.setEnabled(self.available)
         self.auto.toggled.connect(lambda enabled: self.settings.setValue("updates/check", enabled))
         layout.addWidget(self.auto)
-        privacy = QLabel("只更新程序文件，保留照片、校正、挂牌库、拍摄进度和设备授权。\n"
-                         "后台检查不会自动安装。安装前请关闭其他采集窗口。")
+        privacy = QLabel("保留照片、校正、挂牌库、拍摄进度和设备授权。\n"
+                         "确认后才会安装。请先关闭其他采集窗口。")
         privacy.setWordWrap(True)
         layout.addWidget(privacy)
         row = QHBoxLayout()
@@ -128,13 +147,14 @@ class UpdateController(QObject):
         self.close_btn.setText("后台运行")
         self.meter.setVisible(bool(target))
         self.meter.setRange(0, 0)
+        self.transfer_text = ""
         self.message.setText("正在核对程序文件并下载更新…" if target else "正在检查 GitHub 正式版…")
         if target:
             self.button.setText("下载中…")
 
         def work():
             try:
-                result = (download(target, ROOT_USER, cancel, self.progress.emit)
+                result = (download(target, ROOT_USER, cancel, self.progress.emit, status=self.transfer.emit)
                           if target else check_latest(APP_VERSION))
             except Exception as exc:
                 result = exc
@@ -149,13 +169,24 @@ class UpdateController(QObject):
 
         threading.Thread(target=work, name="release-check", daemon=True).start()
 
+    def _show_transfer(self, text):
+        if self.stopped or self.cancel.is_set():
+            return
+        self.transfer_text = text
+        self.meter.setRange(0, 0)
+        self.message.setText(f"{text}…")
+
     def _show_progress(self, count, total):
-        if self.stopped:
+        if self.stopped or self.cancel.is_set():
             return
         self.meter.setRange(0, total)
         self.meter.setValue(count)
-        self.message.setText("正在校验更新包…" if count == total else
-                             f"正在下载，已收到 {count / (1024**2):.1f} MB")
+        if count == total:
+            self.message.setText("正在验证增量还原结果…" if self.transfer_text == "增量更新"
+                                 else "正在校验完整包…")
+        else:
+            received = _size(count) + (f" / {_size(total)}" if total else "")
+            self.message.setText(f"{self.transfer_text}　{received}")
 
     def _finished(self, result):
         if self.stopped:
@@ -178,8 +209,8 @@ class UpdateController(QObject):
             self.button.setText(f"有新版 {self.release.version}")
             self.action.setText("下载更新")
             self.action.setEnabled(bool(self.available))
-            self.message.setText(f"发现正式版 {self.release.version}。" +
-                                 ("下载并验证后可选择安装时间。" if self.available
+            self.message.setText(f"发现正式版 {self.release.version}。\n" +
+                                 (_offer(self.release) if self.available
                                   else "请在 Windows 正式版中安装更新。"))
         else:
             self.button.setText("检查更新")
@@ -200,8 +231,10 @@ class UpdateController(QObject):
 
     def _ready(self):
         self.button.setText(f"安装 {self.package.version}")
-        self.message.setText(f"版本 {self.package.version} 已下载并通过签名验证。\n"
-                             "选择安装后会停止预览、退出程序，完成更新后自动重新打开。")
+        kind = "增量更新" if self.package.source else "完整包"
+        amount = f"（{_size(self.package.size)}）" if self.package.size else ""
+        self.message.setText(f"版本 {self.package.version} {kind}{amount}已通过签名验证。\n"
+                             "安装时会停止预览，更新完成后自动重启软件。")
         self.action.setText("安装并重启")
 
     def _clicked(self):

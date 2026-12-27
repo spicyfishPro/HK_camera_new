@@ -11,6 +11,7 @@ import time
 import uuid
 from pathlib import Path
 
+from .update_delta import DELTA, DELTA_SIG, verify_delta
 from .update_package import (
     EXE, HELPER, INSTALL, INTERNAL, UpdateError, check_installed, is_link, verify_package,
 )
@@ -36,7 +37,7 @@ def discard_download(stage: Path) -> None:
     """只清理已知的临时文件。在用的更新器和意外出现的任何其他文件都会留下。"""
     try:
         check_stage(stage)
-        for name in (ARCHIVE, HELPER, "ready", "done"):
+        for name in (ARCHIVE, DELTA, DELTA_SIG, HELPER, "ready", "done"):
             (stage / name).unlink(missing_ok=True)
         stage.rmdir()
     except (OSError, UpdateError):
@@ -118,8 +119,20 @@ def replace_program(stage: Path, version: str, digest: str, signature: bytes) ->
     payload, previous = stage / PAYLOAD, stage / BACKUP
     if any(p.exists() or is_link(p) for p in (previous, payload, stage / "ready", stage / "done")):
         raise UpdateError("更新工作目录已使用")
-    verify_package(stage / ARCHIVE, version, digest, signature, extract=payload)
-    check_installed(root, version)
+    delta, proof = stage / DELTA, stage / DELTA_SIG
+    base = None
+    if delta.exists() or proof.exists():
+        if ((stage / ARCHIVE).exists() or is_link(proof) or not proof.is_file()
+                or proof.stat().st_size != 64 or not delta.is_file()):
+            raise UpdateError("增量安装文件不完整或存在冲突")
+        base = check_installed(root, version)
+        verify_delta(delta, root, base, version, digest, signature, proof.read_bytes(), extract=payload)
+    else:
+        verify_package(stage / ARCHIVE, version, digest, signature, extract=payload)
+    # 还原期间也可能有其他进程更改原目录，移动前重新核对。
+    current = check_installed(root, version)
+    if base is not None and base != current:
+        raise UpdateError("还原期间原程序已变化，请重新检查更新")
     previous.mkdir(mode=0o700)
     performed = []
     try:
@@ -161,10 +174,11 @@ def run_after_exit(stage: Path, pid: int, version: str, digest: str, signature: 
             _spawn([str(stage.parent / EXE)], stage.parent)
         raise
     finally:
-        try:
-            (stage / ARCHIVE).unlink(missing_ok=True)
-        except OSError:
-            pass
+        for name in (ARCHIVE, DELTA, DELTA_SIG):
+            try:
+                (stage / name).unlink(missing_ok=True)
+            except OSError:
+                pass
     (stage / "done").touch(exist_ok=False)
 
 

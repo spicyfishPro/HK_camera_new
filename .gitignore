@@ -12,6 +12,7 @@ venv/
 build/
 build_tmp/
 dist/
+/release/
 *.manifest
 
 # Runtime output and machine-local settings

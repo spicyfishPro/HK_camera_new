@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 import ctypes
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-import urllib.request
-import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
@@ -21,30 +22,73 @@ from core.build_info import APP_VERSION
 from core.device_auth import DeviceClient, _encode
 from core.device_credentials import WindowsVault
 from core.progress_sync import DEVICE_PREFIX, Outbox
+from core.update_delta import DELTA, DELTA_SIG, delta_name
 from core.update_install import ARCHIVE, new_stage
 from core.update_package import (
-    EXE, HELPER, INFO, INTERNAL, MANIFEST, asset_name, file_hash, installed_files, verify_package,
+    BLOCK, EXE, HELPER, INFO, INTERNAL, MANIFEST, MAX_DOWNLOAD, asset_name,
+    file_hash, installed_files, verify_package, version_key,
 )
-from core.updates import Release
+from core.updates import API, Release, _open, _read, check_latest, download
 from device_fixtures import LabDevice
 
 
 BASELINES = {
     "2.9": "34e793cdfb2504abe9ebe7d807ba7ea6cb8bb541f9781dbbb5b7a5c89ee97636",
     "2.10": "3989ca0c156763df78d272436fc29ceb598e26251c0c3c9269ee1b9bcb84f4eb",
+    "3.0": "ac7abf4b1771389888c42863337890dd548fac029b0f14be17d7cce69eb19b19",
 }
 
 
 def old_app(root: Path, work: Path, version: str):
     old = Release(version)
     baseline = work / old.name
-    with urllib.request.urlopen(old.url, timeout=60) as src, baseline.open("xb") as dst:
-        shutil.copyfileobj(src, dst)
-    if file_hash(baseline) != BASELINES[version]:
+    with _open(old.url, timeout=60) as src, baseline.open("xb") as dst:
+        while block := src.read(BLOCK):
+            if dst.tell() + len(block) > MAX_DOWNLOAD:
+                raise ValueError("基准发行包过大")
+            dst.write(block)
+    digest = file_hash(baseline)
+    if version in BASELINES and digest != BASELINES[version]:
         raise ValueError("基准发行包不匹配")
-    with zipfile.ZipFile(baseline) as z:
-        z.extractall(root)
+    verify_package(baseline, version, digest, _read(old.url + ".sig", 64), extract=root)
     assert json.loads((root / INFO).read_bytes())["app_version"] == old.version
+
+
+def stage_delta(root, version, archive, digest, signature, proof):
+    """用待发布附件模拟 GitHub 响应。实际执行检查、选包、下载、验签和还原预检。"""
+    release = Release(APP_VERSION)
+    delta = archive.parent / delta_name(version, APP_VERSION)
+    delta_url = release.delta_url(version)
+    files = {release.url + ".sha256": archive.with_suffix(".zip.sha256").read_bytes(),
+             release.url + ".sig": signature, delta_url + ".sig": proof}
+    assets = []
+    for url, path in ((release.url, archive), (delta_url, delta)):
+        assets.append(dict(name=path.name, browser_download_url=url, state="uploaded",
+                           size=path.stat().st_size, digest="sha256:" + file_hash(path)))
+        assets.append(dict(name=path.name + ".sig", browser_download_url=url + ".sig",
+                           state="uploaded", size=64))
+    files[API] = json.dumps(dict(tag_name="v" + APP_VERSION, draft=False, prerelease=False,
+                                 assets=assets)).encode()
+
+    def response(url, timeout=12):
+        if url == delta_url:
+            stream = delta.open("rb")
+            stream.headers = {"Content-Length": str(delta.stat().st_size)}
+            return stream
+        assert url in files, "Unexpected request or full ZIP fallback"
+        return io.BytesIO(files[url])
+
+    with patch("core.updates._open", side_effect=response):
+        target = check_latest(version)
+        assert target and target.delta and target.delta.source == version
+        pending = download(target, root, threading.Event(), lambda *_: None)
+    assert pending.source == version and pending.signature == signature and pending.digest == digest
+    assert pending.size == delta.stat().st_size < archive.stat().st_size
+    assert file_hash(pending.stage / DELTA) == file_hash(delta)
+    assert (pending.stage / DELTA_SIG).read_bytes() == proof
+    assert not (pending.stage / ARCHIVE).exists()
+    print(f"Selected and verified {pending.size} delta bytes, no full ZIP request", flush=True)
+    return pending.stage
 
 
 def close_and_verify(exe: Path) -> None:
@@ -88,18 +132,20 @@ def close_and_verify(exe: Path) -> None:
         kernel.CloseHandle(handle)
 
 
-def check(version: str):
+def check(version: str, proof: bytes | None = None):
     if os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise RuntimeError("只允许在临时 Windows CI 环境运行")
     archive = Path(__file__).resolve().parents[1] / "release" / asset_name(APP_VERSION)
     digest, signature = file_hash(archive), bytes.fromhex(os.environ["UPDATE_SIGNATURE"])
+    mode = "full" if proof is None else "delta"
+    print(f"Windows upgrade {version} -> {APP_VERSION} ({mode}), SHA256 {digest}", flush=True)
     work = Path(tempfile.mkdtemp(prefix="upgrade-", dir=os.environ["RUNNER_TEMP"]))
     root = work / "现场 RGB Capture"
     os.environ["LOCALAPPDATA"] = str(work / "临时用户")
     verify_package(archive, APP_VERSION, digest, signature, extract=work / "signed")
     assert json.loads((work / "signed" / INFO).read_bytes())["git_commit"] == os.environ["GITHUB_SHA"]
     old_app(root, work, version)
-    # Use the helper and manifest shipped by the old release, without modifying that installation.
+    # 保持基准安装目录不变。首次引入增量协议时，额外测试刚打包的独立更新器。
     assert (root / INTERNAL / HELPER).is_file()
     assert json.loads((root / MANIFEST).read_bytes()) == installed_files(root)
     print(f"Verified unmodified {version} release, original update helper and manifest", flush=True)
@@ -122,9 +168,16 @@ def check(version: str):
         path.write_bytes(os.urandom(512))
         tracked.append(path)
     before = {path: file_hash(path) for path in tracked}
-    stage = new_stage(root)
-    shutil.copyfile(archive, stage / ARCHIVE)
-    shutil.copyfile(root / INTERNAL / HELPER, stage / HELPER)
+    helper = root / INTERNAL / HELPER
+    if proof is None:
+        stage = new_stage(root)
+        shutil.copyfile(archive, stage / ARCHIVE)
+    else:
+        stage = stage_delta(root, version, archive, digest, signature, proof)
+        if version_key(version) < version_key("3.0.1"):
+            helper = work / "signed" / INTERNAL / HELPER
+            print("Testing the new delta helper on a pre-3.0.1 installation", flush=True)
+    shutil.copyfile(helper, stage / HELPER)
     parent = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(4)"])
     updater = subprocess.Popen([str(stage / HELPER), str(parent.pid), APP_VERSION, digest,
                                 signature.hex()], cwd=stage,
@@ -140,6 +193,7 @@ def check(version: str):
     close_and_verify(root / EXE)
     assert not stage.exists(), f"更新临时文件未清理 {list(stage.iterdir())}"
     assert installed_files(root) == installed_files(work / "signed")
+    assert (root / MANIFEST).read_bytes() == (work / "signed" / MANIFEST).read_bytes()
     assert {path: file_hash(path) for path in tracked} == before
     assert Outbox(outbox.path).device_batch(device.device_id) == pending
     assert vault.path.read_bytes() == credential
@@ -154,5 +208,12 @@ def check(version: str):
 
 
 if __name__ == "__main__":
+    proofs = json.loads(os.environ.get("DELTA_SIGNATURES") or "{}")
+    release_dir = Path(__file__).resolve().parents[1] / "release"
+    if (not isinstance(proofs, dict) or {p.name for p in release_dir.glob("*.delta")} !=
+            {delta_name(v, APP_VERSION) for v in proofs}):
+        raise ValueError("请提供与本次所有增量包对应的公开签名")
     for baseline_version in BASELINES:
         check(baseline_version)
+    for baseline_version, proof_hex in proofs.items():
+        check(baseline_version, bytes.fromhex(proof_hex))

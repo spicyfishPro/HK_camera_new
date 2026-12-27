@@ -2,11 +2,11 @@
 
 面向海康工业相机的 Windows 图像采集软件。应用使用 Python 3.12、PyQt6、OpenCV 和 PyInstaller，拍摄电脑需自行安装海康 MVS 开发套件、Python 示例、64 位运行库与相机驱动。未装相机组件时也能启动并申请设备授权。
 
-**[下载 Windows 64 位版](https://github.com/spicyfishPro/HK_camera_new/releases/tag/v3.0)** · [逐台安装与开拍说明](docs/INSTALL.txt)
+**[下载 Windows 64 位正式版](https://github.com/spicyfishPro/HK_camera_new/releases/latest)** · [逐台安装与开拍说明](docs/INSTALL.txt)
 
 从 Release 下载带 windows-x86_64 的 ZIP，完整解压后运行 RGB_Capture.exe。海康组件仅从本机指定的安装路径加载。自定义路径、授权、照片备份和升级步骤见安装说明。
 
-## 3.0 现场使用
+## 现场使用
 
 - **外观切换**　点击「外观」或按 Alt+T，在经典、现代浅色和现代深色之间切换。默认使用现代浅色。经典版沿用 2.10 的操作布局，选择会保存在本机。
 
@@ -16,6 +16,7 @@
 - 已连接的相机会跟着当前采集页走。切页会等待在途取帧结束，保留真实相机参数并恢复原先的预览状态。各页独立保留保存目录、校正和进度。二维码模式需要重新识别挂牌。
 - **从 2.7 或 2.8 升级需手动安装一次**。先关闭软件，备份原目录。只换入新版 RGB_Capture.exe、_internal 整个程序文件夹及 INSTALL.txt。保留原位置的其他文件和照片，继续使用原 Windows 账号。
 - 从 2.9 开始，右下角可检查更新。启动后及每 12 小时在后台检查 GitHub 正式版，可关闭自动检查。用户确认下载和安装，签名验证通过且采集空闲后，重启完成更新。
+- **3.0.1 起优先增量更新**。已安装 2.9、2.10 或 3.0 的电脑首次升级仍需下载一次完整 ZIP。以后如有匹配的增量，软件会显示预计下载量，复用本机未变的文件和程序片段。无法使用增量时会改用完整包，可随时取消。新电脑仍下载完整 ZIP。详见[更新说明](docs/software-updates.md)。
 
 ## 单张重拍与采样 Rep 数
 
@@ -76,6 +77,7 @@ python -m unittest discover -s tests -v
 
 - `RGB_Capture-v<版本>-windows-x86_64.zip`
 - 对应的 `.zip.sha256` 校验文件与 `.zip.sig` 发行签名
+- 可选的 `RGB_Capture-v<新版>-windows-x86_64.from-v<旧版>.delta` 与对应的 `.delta.sig`。工作流为最近最多三个匹配的正式版分别生成直达新版的增量。
 
 手动运行工作流会上传短期构建产物。标签构建只创建草稿，已有发行版不会被标签重建覆盖。在受信任的发行机器上完成[离线签名及更新验收](docs/software-updates.md)后发布。
 

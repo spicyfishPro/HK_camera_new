@@ -8,7 +8,7 @@ from test_capture_ui import pump
 from test_qr_ui import QApplication, MainWindow, _FakeScorer
 from PyQt6.QtCore import Qt
 from PyQt6.QtTest import QTest
-from core.updates import Download, Release
+from core.updates import DeltaAsset, Download, Release
 from ui.update_controller import install_blocked
 
 
@@ -99,6 +99,54 @@ class UpdateTests(unittest.TestCase):
             self.assertIn("失败", install_blocked(self.win))
         with patch.object(self.win, "pipeline", has_failures=False, pending_count=1):
             self.assertIn("保存", install_blocked(self.win))
+
+    def test_delta_offer_transfer_fallback_and_confirmed_install_are_distinct(self):
+        ui = self.ui
+        release = Release("3.2", 116736193, "a"*64, DeltaAsset("3.0.1", 1063232))
+        ui._finished(release)
+        self.assertIn("增量更新 1.06 MB", ui.message.text())
+        self.assertIn("99%", ui.message.text())
+        self.assertIn("116.74 MB", ui.message.text())
+        self.assertFalse(ui.box.isVisible())
+        ui.show()
+        self.assertEqual(ui.action.text(), "下载更新")
+        ui._show_transfer("增量更新")
+        ui._show_progress(400000, release.delta.size)
+        self.assertEqual(ui.meter.maximum(), release.delta.size)
+        self.assertIn("400 KB", ui.message.text())
+        ui._show_progress(release.delta.size, release.delta.size)
+        self.assertIn("还原", ui.message.text())
+        ui._show_transfer("增量不可用，正在下载完整包")
+        ui._show_progress(1_000_000, release.size)
+        self.assertIn("完整包", ui.message.text())
+        self.assertEqual(ui.meter.maximum(), release.size)
+        ui._finished(Download(Mock(), release.version, release.digest, bytes(64), size=release.size))
+        self.assertIn("完整包", ui.message.text())
+        self.assertIsNone(ui.install)
+        self.assertEqual(ui.action.text(), "安装并重启")
+
+    def test_background_delta_download_can_finish_without_installing(self):
+        release = Release("3.2", 10_000_000, "a"*64, DeltaAsset("3.0.1", 300_000))
+        gate = threading.Event()
+
+        def fetch(target, root, cancel, progress, *, status):
+            status("增量更新")
+            progress(100_000, 300_000)
+            gate.wait(3)
+            return Download(Mock(), target.version, target.digest, bytes(64), "3.0.1", 300_000)
+
+        self.ui._finished(release)
+        with patch("ui.update_controller.download", side_effect=fetch):
+            self.ui.show()
+            self.ui.action.click()
+            self.assertTrue(pump(lambda: self.ui.meter.value() == 100_000))
+            self.ui.close_btn.click()
+            gate.set()
+            self.assertTrue(pump(lambda: not self.ui.busy))
+            self.assertIn("增量更新", self.ui.message.text())
+            self.assertIn("300 KB", self.ui.message.text())
+            self.assertFalse(self.ui.box.isVisible())
+            self.assertIsNone(self.ui.install)
 
     def test_normal_exit_never_installs_downloaded_update(self):
         self.ui._finished(Download(Mock(), "2.10", "d"*64, bytes(64)))

@@ -1,7 +1,9 @@
 """GitHub 正式版查询与下载。所有请求匿名，无需账号、设备凭据或挂牌数据。"""
 from __future__ import annotations
 
+import errno
 import hashlib
+import http.client
 import json
 import re
 import shutil
@@ -13,10 +15,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event
 
+from .update_delta import DELTA, DELTA_SIG, delta_message, delta_name, verify_delta
 from .update_install import ARCHIVE, discard_download, new_stage, start_updater
 from .update_package import (
-    BLOCK, MAX_DOWNLOAD, UpdateError, asset_name, check_installed, verify_package,
-    verify_signature, version_key,
+    BLOCK, MAX_DOWNLOAD, InsufficientSpace, UpdateError, asset_name, check_installed,
+    verify_package, verify_release_message, verify_signature, version_key,
 )
 
 REPO = "spicyfishPro/HK_camera_new"
@@ -27,10 +30,18 @@ HOSTS = {"github.com", "api.github.com", "release-assets.githubusercontent.com",
 
 
 @dataclass(frozen=True)
+class DeltaAsset:
+    source: str
+    size: int | None = None
+    digest: str | None = None
+
+
+@dataclass(frozen=True)
 class Release:
     version: str
     size: int | None = None
     digest: str | None = None
+    delta: DeltaAsset | None = None
 
     @property
     def name(self):
@@ -40,6 +51,9 @@ class Release:
     def url(self):
         return f"{WEB}/download/v{self.version}/{self.name}"
 
+    def delta_url(self, source):
+        return f"{WEB}/download/v{self.version}/{delta_name(source, self.version)}"
+
 
 @dataclass(frozen=True)
 class Download:
@@ -47,6 +61,8 @@ class Download:
     version: str
     digest: str
     signature: bytes
+    source: str | None = None
+    size: int | None = None
 
     def start(self):
         return start_updater(self.stage, self.version, self.digest, self.signature)
@@ -94,7 +110,31 @@ def _read(url, limit):
     return data
 
 
-def _parse_release(data: dict) -> Release:
+def _find_delta(assets, current, version, full_size):
+    if current is None or version_key(current) >= version_key(version):
+        return None
+    name = delta_name(current, version)
+    pair = {}
+    for item in assets:
+        if not isinstance(item, dict) or item.get("name") not in (name, name + ".sig"):
+            continue
+        key = item["name"]
+        if (key in pair or item.get("state") != "uploaded"
+                or item.get("browser_download_url") != f"{WEB}/download/v{version}/{key}"):
+            return None
+        pair[key] = item
+    if len(pair) != 2 or pair[name + ".sig"].get("size") != 64:
+        return None
+    size, digest = pair[name].get("size"), pair[name].get("digest")
+    if type(size) is not int or not 0 < size < full_size - 64:
+        return None
+    if digest is not None and (not isinstance(digest, str)
+                               or not re.fullmatch("sha256:[0-9a-f]{64}", digest)):
+        return None
+    return DeltaAsset(current, size, digest[7:] if digest else None)
+
+
+def _parse_release(data: dict, current: str | None = None) -> Release:
     if (not isinstance(data, dict) or data.get("draft") is not False
             or data.get("prerelease") is not False or not isinstance(data.get("tag_name"), str)
             or not data["tag_name"].startswith("v")):
@@ -122,7 +162,8 @@ def _parse_release(data: dict) -> Release:
     if digest is not None and (not isinstance(digest, str)
                                or not re.fullmatch("sha256:[0-9a-f]{64}", digest)):
         raise UpdateError("GitHub 文件摘要格式错误")
-    return Release(version, size, digest[7:] if digest else None)
+    return Release(version, size, digest[7:] if digest else None,
+                   _find_delta(assets, current, version, size))
 
 
 def check_latest(current: str) -> Release | None:
@@ -138,7 +179,7 @@ def check_latest(current: str) -> Release | None:
             release = Release(location[len(prefix):])
     else:
         try:
-            release = _parse_release(json.loads(metadata))
+            release = _parse_release(json.loads(metadata), current)
         except (ValueError, TypeError) as exc:
             raise UpdateError("无法解析 GitHub 发行信息") from exc
     return release if version_key(release.version) > version_key(current) else None
@@ -149,49 +190,101 @@ def _cancelled(cancel):
         raise Cancelled("下载已取消")
 
 
-def download(release: Release, root: Path, cancel: Event, progress) -> Download:
-    """后台工作线程。签名、下载、清单任一失败都不会改动已安装程序。"""
+def _transfer(url, dest, size, digest, root, cancel, progress):
     _cancelled(cancel)
-    check_installed(root, release.version)
+    start = time.monotonic()
+    with _open(url, timeout=30) as src, dest.open("xb") as dst:
+        length = src.headers.get("Content-Length")
+        if length is not None and not re.fullmatch("[0-9]{1,10}", length):
+            raise UpdateError("更新包大小无效")
+        total = int(length) if length is not None else size
+        if (total is not None and (not 0 < total <= MAX_DOWNLOAD
+                                  or size is not None and size != total)):
+            raise UpdateError("更新包大小不符")
+        if total and shutil.disk_usage(root).free < total + 64 * 1024**2:
+            raise InsufficientSpace("磁盘空间不足，请清理后重试")
+        count = 0
+        h = hashlib.sha256()
+        while True:
+            _cancelled(cancel)
+            block = src.read(BLOCK // 4)
+            if not block:
+                break
+            if time.monotonic() - start > 1800:
+                raise UpdateError("下载超时，请稍后重试")
+            count += len(block)
+            if count > (total or MAX_DOWNLOAD):
+                raise UpdateError("更新包超过允许大小")
+            h.update(block)
+            dst.write(block)
+            progress(count, total or 0)
+    _cancelled(cancel)
+    if not count or (digest and h.hexdigest() != digest) or (total and count != total):
+        raise UpdateError("下载不完整或校验失败")
+    return count
+
+
+def _download_delta(release, delta, root, base, digest, signature, stage, cancel, progress):
+    _cancelled(cancel)
+    url = release.delta_url(base.version)
+    proof = _read(url + ".sig", 64)
+    _cancelled(cancel)
+    if len(proof) != 64:
+        raise UpdateError("增量签名不完整")
+    if delta.digest:
+        verify_release_message(delta_message(base.version, release.version, digest, delta.digest), proof)
+    count = _transfer(url, stage / DELTA, delta.size, delta.digest, root, cancel, progress)
+    verify_delta(stage / DELTA, root, base, release.version, digest, signature, proof,
+                 checkpoint=lambda: _cancelled(cancel))
+    _cancelled(cancel)
+    with (stage / DELTA_SIG).open("xb") as dst:
+        dst.write(proof)
+    return Download(stage, release.version, digest, signature, base.version, count)
+
+
+def download(release: Release, root: Path, cancel: Event, progress, *, status=lambda text: None) -> Download:
+    """先验证正式版签名，再尝试较小的匹配增量。全量回退只允许一次。"""
+    _cancelled(cancel)
+    base = check_installed(root, release.version, checkpoint=lambda: _cancelled(cancel))
     _cancelled(cancel)
     checksum = _read(release.url + ".sha256", 512).decode("ascii").strip()
     digest = checksum[:64]
     if (checksum != f"{digest}  {release.name}"
             or (release.digest is not None and digest != release.digest)):
         raise UpdateError("GitHub 摘要与文件校验值不一致")
+    _cancelled(cancel)
     signature = _read(release.url + ".sig", 64)
     verify_signature(release.version, digest, signature)
     _cancelled(cancel)
+    delta = release.delta
+    if release.size is None:
+        # API 限流时 latest 只提供版本号。点击下载后才探测小签名，避免直接走完整包。
+        delta = DeltaAsset(base.version)
     stage = new_stage(root)
     try:
-        dest = stage / ARCHIVE
-        start = time.monotonic()
-        with _open(release.url, timeout=30) as src, dest.open("xb") as dst:
-            length = src.headers.get("Content-Length")
-            total = int(length) if length is not None else release.size
-            if (total is not None and (not 0 < total <= MAX_DOWNLOAD
-                                      or release.size is not None and release.size != total)):
-                raise UpdateError("更新包大小不符")
-            if total and shutil.disk_usage(root).free < total + 64 * 1024**2:
-                raise UpdateError("磁盘空间不足，请清理后重试")
-            count = 0
-            h = hashlib.sha256()
-            while block := src.read(BLOCK // 4):
+        if delta and delta.source == base.version:
+            status("增量更新")
+            try:
+                return _download_delta(release, delta, root, base, digest, signature, stage,
+                                       cancel, progress)
+            except (Cancelled, InsufficientSpace):
+                raise
+            except (UpdateError, OSError, http.client.HTTPException) as exc:
                 _cancelled(cancel)
-                if time.monotonic() - start > 1800:
-                    raise UpdateError("下载超时，请稍后重试")
-                count += len(block)
-                if count > (total or MAX_DOWNLOAD):
-                    raise UpdateError("更新包超过允许大小")
-                h.update(block)
-                dst.write(block)
-                progress(count, total or 0)
+                if isinstance(exc, OSError) and not isinstance(exc, urllib.error.URLError) and (
+                        exc.filename is not None or exc.errno in (errno.ENOSPC, errno.EACCES, errno.EROFS)):
+                    raise
+                # 损坏或不可用的补丁不进入安装器。全量包仍须通过独立的签名和内容验证。
+                (stage / DELTA).unlink(missing_ok=True)
+                (stage / DELTA_SIG).unlink(missing_ok=True)
+                status("增量不可用，正在下载完整包")
+        else:
+            status("完整包")
         _cancelled(cancel)
-        if h.hexdigest() != digest or (total and count != total):
-            raise UpdateError("下载不完整或校验失败")
-        verify_package(dest, release.version, digest, signature)
+        count = _transfer(release.url, stage / ARCHIVE, release.size, digest, root, cancel, progress)
+        verify_package(stage / ARCHIVE, release.version, digest, signature)
         _cancelled(cancel)
-        return Download(stage, release.version, digest, signature)
+        return Download(stage, release.version, digest, signature, size=count)
     except Exception:
         discard_download(stage)
         raise
