@@ -99,11 +99,17 @@ class AppearanceMenu(QObject):
             f"QMenu::item:selected {{background:{selected};color:{active};}}"
             f"QMenu::item:checked {{font-weight:600;color:{active};}}")
         w.tag_source.installEventFilter(self)
+        # 新页眉的角落控件起初位于 (0, 0)。等页签和数据源排好再显示入口，
+        # 避免慢速重绘时将上一种布局的按钮留在新控件上。
+        self.button.hide()
         self.reflow.start(0)
 
     def eventFilter(self, obj, event):  # noqa: N802
         if event.type() in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show,
                             QEvent.Type.LayoutRequest):
+            if (obj is not self.window.tabs and self.button.isVisible()
+                    and obj.geometry().intersects(self.button.geometry())):
+                self.button.hide()
             self.reflow.start(0)
         return False
 

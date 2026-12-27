@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 import unittest
 from unittest.mock import patch
 
@@ -112,8 +113,19 @@ class RetakeRepTests(test_appearance.AppearanceFixture):
         before = len(stream.shutters)
         stream.frame = card("P1", mark=before * 23 + 10)
         if t.auto.enabled:
-            feed(t, stream.frame, timeout=12)
-        self.assertTrue(pump(t.btn_snap.isEnabled, 10))
+            # 模拟连续取流。慢速桌面可能在布局或查询时消耗掉上一批帧的有效期。
+            # 使用新的识别结果后才允许按一次快门，保留生产环境的过期和挂牌检查。
+            deadline = time.monotonic() + 12
+            scanner = t.auto.scanner
+            while time.monotonic() < deadline:
+                feed(t, stream.frame, timeout=12)
+                if (t.btn_snap.isEnabled() and t.auto.matched()
+                        and time.perf_counter() - scanner._last < scanner.max_age / 2):
+                    break
+            else:
+                self.fail("未能在连续取流中取得新鲜、匹配的挂牌")
+        else:
+            self.assertTrue(pump(t.btn_snap.isEnabled, 10))
         if space:
             t.view.setFocus()
             QTest.keyClick(t.view, Qt.Key.Key_Space)

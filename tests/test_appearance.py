@@ -105,7 +105,18 @@ class AppearanceFixture(unittest.TestCase):
     def select(self, key):
         w = self.window
         menu = w.appearance_menu
-        self.assertTrue(menu.button.isVisible())
+
+        def bounds():
+            return (menu.button.geometry(), w.tabs.tabBar().geometry(), w.tag_source.geometry())
+
+        def positioned():
+            return (not menu.reflow.isActive() and w.tag_source.isVisible()
+                    and menu.button.isVisible())
+
+        # 调用者可能刚刚改变窗口大小，先让页眉完成重排。
+        self.assertTrue(pump(positioned), bounds())
+        rect, tabs, source = bounds()
+        self.assertFalse(rect.intersects(tabs) or rect.intersects(source), bounds())
         # 离屏 QTest 的 click 不会移动系统光标。先移到入口，避免上个窗口
         # 的光标还停在同一菜单项上，导致 Qt 把下一次点击当作关闭菜单。
         QTest.mouseMove(menu.button, menu.button.rect().center())
@@ -124,7 +135,12 @@ class AppearanceFixture(unittest.TestCase):
             self.app.sendEvent(menu.menu, move)
         self.assertEqual(menu.menu.activeAction(), menu.actions[key])
         QTest.mouseClick(menu.menu, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, at)
-        QTest.qWait(35)
+        # 旧位置即使只维持一帧也不能挡住页签或数据源。等待布局事件处理完成，
+        # Windows 在切换大样式表时单次重绘就可能超过 35 ms。
+        if menu.button.isVisible():
+            rect, tabs, source = bounds()
+            self.assertFalse(rect.intersects(tabs) or rect.intersects(source), bounds())
+        self.assertTrue(pump(lambda: not menu.menu.isVisible() and positioned()), bounds())
         self.assertFalse(menu.menu.isVisible())
         self.assertEqual(w.appearance, key, w.statusBar().currentMessage())
         self.assertEqual([name for name, item in menu.actions.items() if item.isChecked()], [key])
