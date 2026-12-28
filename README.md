@@ -1,13 +1,13 @@
 # RGB Capture
 
-RGB Capture 3.0.3 开发版用于海康工业相机的麦穗与籽粒采集。Windows 和 Apple 芯片 Mac 共用一套拍摄、质检、重拍、授权和进度同步流程。未装相机组件时也能启动并申请设备授权。
+RGB Capture 3.0.3 用于海康工业相机的麦穗与籽粒采集。Windows 和 Apple 芯片 Mac 共用一套拍摄、质检、重拍、授权和进度同步流程。未装相机组件时也能启动并申请设备授权。
 
 | 电脑 | 程序和说明 | 拍照前安装 |
 | --- | --- | --- |
 | Windows 10/11 x86_64 | [正式版](https://github.com/spicyfishPro/HK_camera_new/releases/latest) · [安装说明](docs/INSTALL.txt) | 海康 MVS 64 位运行库、驱动和含 Python 示例的开发套件 |
-| M 系列芯片 Mac，macOS 14 及以上 | [双平台测试构建](https://github.com/spicyfishPro/HK_camera_new/actions/workflows/ci.yml) · [安装说明](docs/INSTALL-macOS.txt) | 支持 Apple 芯片的海康 MVS 5.0 macOS 版，使用 USB3 或 GigE 相机 |
+| M 系列芯片 Mac，macOS 14 及以上 | [正式版](https://github.com/spicyfishPro/HK_camera_new/releases/latest) · [安装说明](docs/INSTALL-macOS.txt) | 支持 Apple 芯片的海康 MVS 5.0 macOS 版，使用 USB3 或 GigE 相机 |
 
-Windows 请完整解压后运行 `RGB_Capture.exe`。Mac 请在通过的构建中下载 `RGB_Capture-macos-arm64`，解开外层附件，按说明核对内层 ZIP 和 SHA-256，再将 `RGB Capture.app` 放入“应用程序”。Mac 测试包为临时签名，未做 Apple Developer ID 签名和公证。原有 v3.0.2 Windows 发行附件保持不变。
+Windows 请完整解压后运行 `RGB_Capture.exe`。Mac 请在发行页下载名称含 `macos-arm64` 的 ZIP 和同名校验文件，按说明核对 SHA-256，再将 `RGB Capture.app` 放入“应用程序”。Mac 包使用临时签名，未做 Apple Developer ID 签名和公证。
 
 ## 现场使用
 

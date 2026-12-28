@@ -7,6 +7,9 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
+      macos_15:
+        type: boolean
+        default: false
       build_deltas:
         type: boolean
         default: false
@@ -21,7 +24,7 @@ concurrency:
 jobs:
   build:
     name: Test and build ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.target == 'macos-arm64' && inputs.macos_15 && 'macos-15' || matrix.runner }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
