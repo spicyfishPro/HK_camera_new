@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -45,6 +46,28 @@ class Response(io.BytesIO):
 
     def geturl(self):
         return self.url
+
+
+class InstalledClientTests(unittest.TestCase):
+    def test_original_updater_with_and_without_separate_network_module(self):
+        with patch.object(sys, "path", sys.path.copy()):
+            from scripts.check_windows_update import installed_client
+
+        for version, separate in (("3.0.2", False), ("3.0.3", True)):
+            with self.subTest(version=version), patch("PyInstaller.archive.readers.CArchiveReader") as reader:
+                reader.return_value.toc = {"PYZ.pyz": None}
+                pyz = reader.return_value.open_embedded_archive.return_value
+                sources = {name: "" for name in ("core.update_package", "core.update_delta", "core.update_install")}
+                if separate:
+                    sources["core.network"] = "https_opener = 'from original package'"
+                    sources["core.updates"] = "from .network import https_opener"
+                else:
+                    sources["core.updates"] = "https_opener = 'inline'"
+                pyz.toc = sources
+                pyz.extract.side_effect = sources.__getitem__
+                with installed_client(Path("original"), version) as client:
+                    self.assertEqual(client.https_opener, "from original package" if separate else "inline")
+                self.assertNotIn("_installed_capture.network", sys.modules)
 
 
 class Releases(unittest.TestCase):

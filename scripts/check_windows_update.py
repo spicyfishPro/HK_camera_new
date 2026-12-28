@@ -74,7 +74,11 @@ def installed_client(root: Path, version: str):
     package = ModuleType("_installed_capture")
     package.__path__ = []
     with patch.dict(sys.modules, {package.__name__: package}):
-        for name in ("update_package", "update_delta", "update_install", "updates"):
+        # 3.0.3 起 HTTPS 连接由独立模块提供。只加载旧包自己的实现。
+        modules = ["update_package", "update_delta", "update_install"]
+        if "core.network" in pyz.toc:
+            modules.append("network")
+        for name in (*modules, "updates"):
             module = ModuleType(f"{package.__name__}.{name}")
             module.__package__ = package.__name__
             sys.modules[module.__name__] = module
