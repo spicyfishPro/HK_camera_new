@@ -61,6 +61,10 @@ def _post(action, body):
         raw = res.read(524289)
         if len(raw) > 524288 or res.headers.get_content_type() != "application/json":
             raise DeviceError("平台响应异常，请检查网络。")
+        # 限长 read 对提前到达的 EOF 不一定抛异常。即使残片能解析成 JSON，
+        # 也不能拿一个尚未收全的成功响应核验挂牌。分块响应由 http.client 自行检查。
+        if action == "tag" and res.status == 200 and res.length:
+            raise http.client.IncompleteRead(raw, res.length)
         return res.status, json.loads(raw)
     finally:
         conn.close()
@@ -292,12 +296,14 @@ class DeviceClient:
         try:
             status, result = self._transport(action, body)
         except (OSError, http.client.IncompleteRead) as exc:
-            if action == "tag" and not isinstance(exc, ssl.SSLError):
-                raise DeviceError("挂牌连接中断或超时。", reason="tag_transport") from None
             if action == "tag":
-                raise DeviceError("挂牌服务安全连接失败，请检查系统时间和网络。") from None
+                if isinstance(exc, ssl.SSLError) and not isinstance(exc, (ssl.SSLEOFError, ssl.SSLZeroReturnError)):
+                    raise DeviceError("挂牌服务安全连接失败，请检查系统时间和网络。") from None
+                raise DeviceError("挂牌连接中断或超时。", reason="tag_transport") from None
             raise DeviceError("无法连接平台，待同步记录已保留。") from None
         except (http.client.HTTPException, ValueError, RecursionError):
+            if action == "tag":
+                raise DeviceError("挂牌服务响应异常，请检查网络。") from None
             raise DeviceError("无法连接平台，待同步记录已保留。") from None
         if action == "tag" and status in TRANSIENT_TAG_HTTP:
             raise DeviceError(f"挂牌服务暂不可用（HTTP {status}）。", reason="tag_unavailable")

@@ -1,11 +1,14 @@
+import http.client
+import io
 import json
 import os
 import sqlite3
+import ssl
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from core.device_auth import DeviceClient, DeviceError, STUDENT_BASE, number
@@ -20,6 +23,40 @@ class GrantTests(unittest.TestCase):
     def setUp(self):
         self.lab = LabDevice()
         self.device = self.lab.client
+
+    def test_tag_http_retries_interrupted_response_and_html_gateway_only(self):
+        # 用实际 HTTP 解析器复现限长 read 在对端提前关闭时只返回部分字节的情况。
+        device = DeviceClient(self.lab.vault, clock=lambda: self.lab.now)
+        for status, mime, body, missing, reason in (
+            (200, "application/json", b'{"code":', 12, "tag_transport"),
+            (200, "application/json", b'{}', 20, "tag_transport"),
+            (503, "text/html", b"<html>unavailable", 0, "tag_unavailable"),
+            (200, "application/json", b'{"code":', 0, None),
+            (404, "application/json", b'{"error":"not_found"}', 0, None),
+        ):
+            with self.subTest(status=status, missing=missing, body=body), \
+                    patch("core.device_auth.https_context"), \
+                    patch("core.device_auth.http.client.HTTPSConnection") as connection:
+                sock = Mock()
+                headers = (f"HTTP/1.1 {status} Test\r\nContent-Type: {mime}\r\n"
+                           f"Content-Length: {len(body) + missing}\r\n\r\n")
+                sock.makefile.return_value = io.BytesIO(headers.encode() + body)
+                response = http.client.HTTPResponse(sock)
+                response.begin()
+                connection.return_value.getresponse.return_value = response
+                with self.assertRaises(DeviceError) as caught:
+                    device.call("tag", {"code": "P1"})
+                self.assertEqual(caught.exception.reason or None, reason)
+                connection.return_value.close.assert_called_once()
+
+    def test_tag_tls_disconnect_retries_but_certificate_failure_does_not(self):
+        for error, expected in ((ssl.SSLEOFError, "tag_transport"), (ssl.SSLZeroReturnError, "tag_transport"),
+                                (ssl.SSLCertVerificationError, ""), (ssl.SSLError, "")):
+            with self.subTest(error=error):
+                self.lab.handler = Mock(side_effect=error())
+                with self.assertRaises(DeviceError) as caught:
+                    self.device.call("tag", {"code": "P1"})
+                self.assertEqual(caught.exception.reason, expected)
 
     def test_grant_copy_tampering_and_reprovision(self):
         lab = self.lab
