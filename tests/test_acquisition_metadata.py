@@ -242,24 +242,46 @@ class ImageMetadataWriteTests(unittest.TestCase):
                     self.assertTrue(path.is_file())
                     decoded = cv2.imread(str(path), cv2.IMREAD_COLOR)
                     self.assertEqual(decoded.shape, bgr.shape)
-                    if supports_metadata:
+                    if suffix == ".png" or supports_metadata:
                         self.assertTrue(result.metadata_embedded)
                         self.assertIn(b"<x:xmpmeta", path.read_bytes())
-                        if suffix == ".png" and hasattr(cv2, "imdecodeWithMetadata"):
+                        if hasattr(cv2, "imdecodeWithMetadata"):
                             _, metadata_types, chunks = cv2.imdecodeWithMetadata(
                                 np.fromfile(path, dtype=np.uint8)
                             )
                             self.assertEqual(metadata_types, [cv2.IMAGE_METADATA_XMP])
                             chunk = bytes(np.asarray(chunks[0]).reshape(-1)).rstrip(b"\x00")
-                            self.assertEqual(
-                                xmp_json(chunk)["capture_id"], metadata.capture_id,
-                            )
+                            if suffix == ".jpg":
+                                header = b"http://ns.adobe.com/xap/1.0/\x00"
+                                self.assertEqual(path.read_bytes().count(header), 1)
+                                chunk = chunk.removeprefix(header)
+                            payload = xmp_json(chunk)
+                            self.assertEqual(payload["capture_id"], metadata.capture_id)
+                            self.assertEqual(payload["sample"]["accession_no"], metadata.accession_no)
                     else:
                         self.assertFalse(result.metadata_embedded)
                         self.assertEqual(
                             result.warning,
                             "照片已保存，但未写入采集元数据",
                         )
+
+    def test_png_utf8_xmp_preserves_original_encoded_pixels(self):
+        bgr = np.arange(12 * 8 * 3, dtype=np.uint8).reshape(12, 8, 3)
+        metadata = sample_metadata()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "无挂牌.png"
+            with mock.patch("core.acquisition_metadata.cv2.imencode", wraps=cv2.imencode) as encode:
+                result = save_bgr_with_metadata(bgr, path, metadata)
+                self.assertTrue(result.metadata_embedded)
+                encode.assert_called_once()
+            image = path.read_bytes()
+            self.assertEqual(image[37:41], b"iTXt")
+            size = int.from_bytes(image[33:37], "big")
+            data = image[41:41 + size]
+            self.assertEqual(data, b"XML:com.adobe.xmp" + bytes(5) + metadata.to_xmp_bytes())
+            _, plain = cv2.imencode(".png", bgr, encode.call_args.args[2])
+            self.assertEqual(image[:33] + image[45 + size:], plain.tobytes())
+            np.testing.assert_array_equal(cv2.imdecode(np.frombuffer(image, np.uint8), 1), bgr)
 
     def test_metadata_failure_falls_back_but_plain_save_failure_raises(self):
         bgr = np.zeros((3, 4, 3), dtype=np.uint8)

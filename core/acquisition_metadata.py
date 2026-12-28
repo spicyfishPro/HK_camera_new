@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import time
+import zlib
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -320,28 +321,45 @@ def save_bgr_plain(bgr: np.ndarray, path: Path) -> None:
     buf.tofile(str(path))
 
 
+def _write_png_with_xmp(path: Path, buf: np.ndarray, xmp: bytes) -> None:
+    """OpenCV 4.13 会把 UTF-8 当作拉丁文 tEXt。用 iTXt 保留中文群体、材料和拍摄人。"""
+    image = memoryview(buf).cast("B")
+    if image[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR":
+        raise RuntimeError("PNG 文件头无效")
+    # 关键词、未压缩标记和方法、空语言标签及空翻译关键词。
+    payload = b"XML:com.adobe.xmp\x00\x00\x00\x00\x00" + xmp
+    chunk = b"iTXt" + payload
+    with path.open("wb") as stream:
+        # 8 字节签名和 25 字节 IHDR 后写入 XMP，复用编码缓冲，不复制或重编码像素。
+        stream.write(image[:33])
+        stream.write(len(payload).to_bytes(4, "big"))
+        stream.write(chunk)
+        stream.write(zlib.crc32(chunk).to_bytes(4, "big"))
+        stream.write(image[33:])
+
+
 def _save_jpeg_or_png_with_xmp(
     bgr: np.ndarray, path: Path, xmp: bytes,
 ) -> tuple[float, float]:
-    encoder = getattr(cv2, "imencodeWithMetadata", None)
-    metadata_type = getattr(cv2, "IMAGE_METADATA_XMP", None)
-    if encoder is None or metadata_type is None:
-        raise RuntimeError("当前 OpenCV 不支持 XMP 元数据编码")
     ext = path.suffix.lower()
-    # OpenCV 4.13 的 PNG 后端把 XMP 当 C 字符串交给 libpng；显式补 NUL
-    # 防止编码器读取到 numpy 缓冲末尾之后的随机字节。NUL 本身不会写进 iTXt。
-    metadata_payload = xmp + b"\x00" if ext == ".png" else xmp
-    metadata = np.frombuffer(metadata_payload, dtype=np.uint8)
     started = time.perf_counter()
-    ok, buf = encoder(
-        ext, bgr, [metadata_type], [metadata], _encoding_params(ext),
-    )
+    if ext == ".png":
+        ok, buf = cv2.imencode(ext, bgr, _encoding_params(ext))
+    else:
+        # JPEG 后端直接写入 APP1，需要显式提供 XMP 标识。
+        metadata = np.frombuffer(b"http://ns.adobe.com/xap/1.0/\x00" + xmp, dtype=np.uint8)
+        ok, buf = cv2.imencodeWithMetadata(
+            ext, bgr, [cv2.IMAGE_METADATA_XMP], [metadata], _encoding_params(ext),
+        )
     if not ok:
         raise RuntimeError("OpenCV XMP 元数据编码失败")
     encoded = time.perf_counter()
     log.info("capture memory encoding_buffer_bytes=%s input_bytes=%s path=%s",
              buf.nbytes, bgr.nbytes, path.name)
-    buf.tofile(str(path))
+    if ext == ".png":
+        _write_png_with_xmp(path, buf, xmp)
+    else:
+        buf.tofile(str(path))
     return encoded - started, time.perf_counter() - encoded
 
 
