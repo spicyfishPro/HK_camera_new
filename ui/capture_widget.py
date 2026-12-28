@@ -425,6 +425,7 @@ class CaptureWidget(QWidget):
     bearer_key_changed = pyqtSignal(str)
     tag_lock_changed = pyqtSignal()
     _device_tag_done = pyqtSignal(int, object)
+    _tag_transport_failed = pyqtSignal(int, str)
     # 手动设备操作接管后，取消主窗口尚未执行的启动自动流程。
     device_control_requested = pyqtSignal()
 
@@ -464,8 +465,14 @@ class CaptureWidget(QWidget):
         self._pipeline_event.connect(self._on_pipeline_event)
         self._capture_attempts = {}
         self._outstanding = set()
-        self._lookup_pool = ThreadPoolExecutor(1, thread_name_prefix="capture-tag")
-        self._lookup_future = None
+        # 取消 Future 不能中断已发出的 HTTPS。保留第二个槽给新挂牌或一次补查。
+        self._lookup_pool = ThreadPoolExecutor(2, thread_name_prefix="capture-tag")
+        self._lookup_futures = []
+        self._tag_retry = None
+        self._tag_transport_errors = 0
+        self._tag_retry_timer = QTimer(self)
+        self._tag_retry_timer.setSingleShot(True)
+        self._tag_retry_timer.timeout.connect(self._retry_current_tag)
         self._setting_format = False
         self._preferred_format = "PNG"
         self._preparing_id = None
@@ -486,6 +493,7 @@ class CaptureWidget(QWidget):
         self._network_manager = QNetworkAccessManager(self)
         self._qr_timeout_request_id: Optional[int] = None
         self._qr_timeout_timer = QTimer(self)
+        self._qr_timeout_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._qr_timeout_timer.setSingleShot(True)
         self._qr_timeout_timer.timeout.connect(self._on_field_tag_request_timeout)
         # 防止参数回填触发 setter
@@ -529,6 +537,7 @@ class CaptureWidget(QWidget):
         sc_esc.activated.connect(self._clear_input_focus)
 
         self._device_tag_done.connect(self._start_resolved_tag)
+        self._tag_transport_failed.connect(self._on_tag_transport_failed)
         self._qr_detection_failed.connect(self._on_qr_detection_failed)
         self.view.display_cleared.connect(self._on_preview_cleared)
         # 启动时尝试加载持久化的白场参考
@@ -1336,12 +1345,21 @@ class CaptureWidget(QWidget):
         self.cb_planting_location.setEnabled(False)
         self.tag_lock_changed.emit()
 
+    def _finish_tag_lookup(self):
+        self._qr_timeout_timer.stop()
+        self._qr_timeout_request_id = None
+        self._tag_retry_timer.stop()
+        self._tag_retry = None
+        self._tag_transport_errors = 0
+        for future in self._lookup_futures:
+            future.cancel()
+        self._lookup_futures.clear()
+
     def _set_qr_request_pending(self, pending: bool) -> None:
         self._qr_request_pending = bool(pending)
         if not pending:
             self.auto.reopening = None
-            self._qr_timeout_timer.stop()
-            self._qr_timeout_request_id = None
+            self._finish_tag_lookup()
         if self.spike_panel is not None:
             self.spike_panel.set_start_busy(self._qr_request_pending)
         self._update_prefix_source_controls()
@@ -1350,9 +1368,6 @@ class CaptureWidget(QWidget):
         """让检测线程/网络回调失效，并取消当前网络请求。"""
         self._qr_request_id += 1
         self._qr_request_code = None
-        if self._lookup_future is not None:
-            self._lookup_future.cancel()
-            self._lookup_future = None
         reply = self._qr_reply
         self._qr_reply = None
         self._set_qr_request_pending(False)
@@ -3022,7 +3037,10 @@ class CaptureWidget(QWidget):
                     info = parse_field_tag_data(device.tag(code, person))
             except (DeviceError, FieldTagError) as exc:
                 if not self._shutting_down:
-                    self._qr_detection_failed.emit(request_id, str(exc))
+                    if isinstance(exc, DeviceError) and exc.reason == "tag_transport":
+                        self._tag_transport_failed.emit(request_id, str(exc))
+                    else:
+                        self._qr_detection_failed.emit(request_id, str(exc))
             except Exception:
                 if not self._shutting_down:
                     self._qr_detection_failed.emit(request_id, "查码失败，请检查本地库、网络和授权")
@@ -3035,7 +3053,32 @@ class CaptureWidget(QWidget):
         else:
             self._qr_timeout_request_id = request_id
             self._qr_timeout_timer.start(10_000)
-            self._lookup_future = self._lookup_pool.submit(lookup)
+            self._lookup_futures.append(self._lookup_pool.submit(lookup))
+            if not offline and self.auto.enabled:
+                # 两次只读查码共享原有 10 秒期限。每次都由设备重新签名。
+                self._tag_retry = lookup
+                self._tag_retry_timer.start(4000)
+
+    def _retry_current_tag(self):
+        lookup = self._tag_retry
+        if lookup is None or self._qr_timeout_request_id != self._qr_request_id:
+            return
+        self._tag_retry = None
+        self._tag_retry_timer.stop()
+        if self._shutting_down or self.auto.scanner.stable != self._qr_request_code:
+            self._invalidate_qr_request()
+            return
+        log.warning("[%s] 挂牌查询未响应，补查一次 request=%s", self.mode, self._qr_request_id)
+        self._lookup_futures.append(self._lookup_pool.submit(lookup))
+
+    def _on_tag_transport_failed(self, request_id, message):
+        if request_id != self._qr_timeout_request_id or self._shutting_down:
+            return
+        self._tag_transport_errors += 1
+        if self._tag_retry is not None:
+            self._retry_current_tag()
+        elif self._tag_transport_errors >= len(self._lookup_futures):
+            self._on_qr_detection_failed(request_id, message)
 
     def _request_field_tag_api(self, request_id: int, code: str) -> None:
         """发送固定端点请求；Bearer 不进入状态栏、异常文本或日志。"""
@@ -3065,8 +3108,13 @@ class CaptureWidget(QWidget):
         ):
             return
         code = self._qr_request_code
+        log.warning("[%s] 挂牌超时 request=%s offline=%s running=%d queued=%d",
+                    self.mode, request_id, self._offline,
+                    sum(f.running() for f in self._lookup_futures),
+                    sum(not f.done() and not f.running() for f in self._lookup_futures))
         self._invalidate_qr_request()
-        message = "挂牌服务请求超时（10 秒）"
+        message = ("本地挂牌库读取超时，请检查磁盘和库文件。" if self._offline else
+                   "挂牌服务请求超时（10 秒），请检查网络后重试。")
         if self.auto.enabled:
             self.auto.reject(code, message)
         else:
@@ -3098,8 +3146,7 @@ class CaptureWidget(QWidget):
         if request_id != self._qr_request_id or not self._qr_request_pending:
             reply.deleteLater()
             return
-        self._qr_timeout_timer.stop()
-        self._qr_timeout_request_id = None
+        self._finish_tag_lookup()
 
         status_value = reply.attribute(
             QNetworkRequest.Attribute.HttpStatusCodeAttribute
@@ -3125,6 +3172,8 @@ class CaptureWidget(QWidget):
     def _start_resolved_tag(self, request_id, info):
         if request_id != self._qr_request_id or not self._qr_request_pending or self._shutting_down:
             return
+        # 手输时仍需锁住登记人和挂牌，但选目录的时间不能计入网络超时。
+        self._finish_tag_lookup()
         if self._device:
             try:
                 self._device.check()

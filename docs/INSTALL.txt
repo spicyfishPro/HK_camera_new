@@ -1,4 +1,4 @@
-RGB Capture 3.0.2  |  Windows 64 位安装与开拍
+RGB Capture 3.0.3  |  Windows 64 位安装与开拍
 
 1. 在 Windows 10/11 64 位电脑上使用固定的 Windows 账号。把 ZIP 全部解压到
    有写入权限的本机目录，保留 RGB_Capture.exe 和 _internal。不要在 ZIP 内运行。
@@ -56,9 +56,9 @@ RGB Capture 3.0.2  |  Windows 64 位安装与开拍
 
 升级与数据保留
 
-首次从 2.7 或 2.8 升至 3.0.2 需要手动操作一次。先等照片保存成功，尽量完成补传，
+首次从 2.7 或 2.8 升至 3.0.3 需要手动操作一次。先等照片保存成功，尽量完成补传，
 关闭软件并备份整个旧目录。把旧 RGB_Capture.exe、_internal 文件夹及 INSTALL.txt
-移到备份处，将 3.0.2 的这三项解压到原位置。不要清空原目录，也不要合并新旧 _internal。
+移到备份处，将 3.0.3 的这三项解压到原位置。不要清空原目录，也不要合并新旧 _internal。
 保留原来的 capture-progress、calibration、logs、挂牌库及所有照片和隐藏归属文件。
 使用同一台电脑和同一 Windows 账号，重新登记本人并选择原照片根目录即可续拍。
 

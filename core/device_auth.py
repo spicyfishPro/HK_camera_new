@@ -286,6 +286,10 @@ class DeviceClient:
             )
         try:
             status, result = self._transport(action, body)
+        except (TimeoutError, ConnectionError, http.client.IncompleteRead):
+            if action == "tag":
+                raise DeviceError("挂牌连接中断或超时，请检查网络后重新核验。", reason="tag_transport") from None
+            raise DeviceError("无法连接平台，待同步记录已保留。") from None
         except (OSError, http.client.HTTPException, ValueError, RecursionError):
             raise DeviceError("无法连接平台，待同步记录已保留。") from None
         if not isinstance(result, dict):

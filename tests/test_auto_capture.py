@@ -336,6 +336,77 @@ class ContinuousCapture(unittest.TestCase):
         self.assertEqual(self.wf.saved_count, 0)
         self.assertEqual(len(self.service.outbox.pending()), 3)
 
+    def test_new_card_does_not_wait_for_stuck_previous_lookup(self):
+        t = self.open(online=True)
+        entered = threading.Event()
+
+        def respond(action, data):
+            if data["code"] == "P1":
+                entered.set()
+                self.gate.wait(8)
+            return 200, self.rows[data["code"]]
+
+        self.lab.handler = respond
+        feed(t, card("P1"))
+        self.assertTrue(pump(entered.is_set))
+        first = t._lookup_futures[0]
+        self.see("P2")
+        self.assertFalse(first.done())
+        self.gate.set()
+        self.assertTrue(pump(first.done))
+        self.app.processEvents()
+        self.assertEqual(t._active_field_tag_code, "P2")
+        self.assertEqual(self.lab.actions, ["tag", "tag"])
+        self.assertFalse(self.stream.shutters)
+
+    def test_slow_tag_one_fresh_signed_retry_and_late_failure(self):
+        t = self.open(online=True)
+        entered = threading.Event()
+        requests = []
+        def respond(action, body):
+            requests.append(json.loads(body)["data"])
+            if len(requests) == 1:
+                entered.set()
+                self.gate.wait(8)
+                raise TimeoutError()
+            return self.lab.transport(action, body)
+
+        self.lab.client._transport = respond
+        feed(t, card("P1"))
+        self.assertTrue(pump(entered.is_set))
+        first = t._lookup_futures[0]
+        self.assertTrue(t._tag_retry_timer.isActive())
+        t._tag_retry_timer.timeout.emit()
+        t._tag_retry_timer.timeout.emit()
+        self.assertTrue(pump(lambda: t.banner.kind == "ready"))
+        self.gate.set()
+        self.assertTrue(pump(first.done))
+        self.app.processEvents()
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0]["payload"], requests[1]["payload"])
+        self.assertNotEqual(requests[0]["nonce"], requests[1]["nonce"])
+        self.assertEqual(t._active_field_tag_code, "P1")
+        self.assertFalse(t._qr_timeout_timer.isActive())
+        self.assertFalse(t.auto.error)
+        self.assertFalse(self.stream.shutters)
+
+    def test_transport_retries_once_but_rate_limit_does_not_retry(self):
+        t = self.open(online=True)
+        def respond(action, data):
+            if data["code"] == "P1":
+                raise ConnectionResetError()
+            return 429, {"error": "throttled"}
+
+        self.lab.handler = respond
+        self.see("P1", state="error", times=7)
+        self.assertEqual(self.lab.actions, ["tag"] * 2)
+        self.assertFalse(t._tag_retry_timer.isActive())
+        self.see("P2", state="error", times=7)
+        self.assertEqual(self.lab.actions, ["tag"] * 3)
+        self.assertIn("频繁", t.auto.error)
+        self.assertFalse(t._tag_retry_timer.isActive())
+        self.assertFalse(self.stream.shutters)
+
     def test_stale_lookup_on_new_card_no_request_loop_and_timeout(self):
         t = self.open(online=True)
         entered = threading.Event()
@@ -354,7 +425,7 @@ class ContinuousCapture(unittest.TestCase):
         first = t._qr_request_id
         feed(t, card("P2"), 4)
         self.assertNotEqual(first, t._qr_request_id)
-        self.assertFalse(self.wf.active)
+        self.assertNotEqual(t._active_field_tag_code, "P1")
         self.gate.set()
         self.assertTrue(pump(lambda: t.banner.kind == "ready"))
         self.assertEqual(t._active_field_tag_code, "P2")

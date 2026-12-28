@@ -13,7 +13,7 @@ from functools import lru_cache
 from .paths import ROOT_BUNDLE
 
 
-APP_VERSION = "3.0.2"
+APP_VERSION = "3.0.3"
 
 
 @dataclass(frozen=True)

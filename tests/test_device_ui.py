@@ -220,6 +220,27 @@ class DeviceUI(unittest.TestCase):
                     self.window.grab().save(str(Path(output) / f"device-{width}-{scale}.png"))
                 )
 
+    def test_online_lookup_timer_stops_before_modal_folder_picker(self):
+        t = self.wheat
+        t._save_root = t._save_dir = None
+        t.set_registration(tag_payload()["photographer"])
+        self.lab.handler = lambda *_: (200, tag_payload())
+        t.le_prefix.setText("P1")
+        state = []
+
+        def choose(*args):
+            state.append((t._qr_timeout_timer.isActive(), t._qr_request_pending, t.tag_locked()))
+            t._on_field_tag_request_timeout()
+            t._on_workflow_start_requested()
+            return str(self.root / "photos")
+
+        with patch("ui.capture_widget.QFileDialog.getExistingDirectory", side_effect=choose):
+            t._on_workflow_start_requested()
+            self.assertTrue(pump(lambda: t.spike_panel.workflow.active))
+        self.assertEqual(state, [(False, True, True)])
+        self.assertEqual(self.lab.actions, ["tag"])
+        t.view.show_warning.assert_not_called()
+
     def test_online_exact_name_and_external_grain(self):
         def handler(action, data):
             if action == "people":
