@@ -89,6 +89,7 @@ def render(output: Path):
     app.setStyle("Fusion")
     app.setPalette(build_palette())
     app.setStyleSheet(QSS)
+    render_custom(app, output)
     render_offline(app, output)
     with tempfile.TemporaryDirectory(prefix="capture-ui-") as directory:
         folder = Path(directory)
@@ -194,6 +195,97 @@ def render(output: Path):
         )
         window.close()
         settle(app)
+
+
+def render_custom(app, output):
+    """核对无挂牌输入、保存和扫码断网恢复。整个过程只访问临时目录和测试设备。"""
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QMessageBox
+    from qr_frames import SimulatedStream, card
+    from test_capture_ui import pump
+
+    scale = os.environ.get("QT_SCALE_FACTOR", "1")
+    lab = LabDevice()
+    person = {"id": 1, "display_name": "测试拍摄人"}
+
+    def respond(action, data):
+        if action == "people":
+            return 200, {"matches": [person]}
+        assert action == "tag"
+        if lab.actions.count("tag") == 1:
+            return 503, {}
+        return 200, dict(tag_payload(code=data["code"]), photographer=person)
+
+    lab.handler = respond
+    with tempfile.TemporaryDirectory(prefix="capture-custom-") as directory:
+        folder = Path(directory)
+        with patch("ui.capture_widget.BRISQUEScorer", return_value=_FakeScorer()), \
+                patch("ui.main_window.ROOT_USER", folder):
+            window = MainWindow(reporter=SyncService(folder / "queue", start=False, device=lab.client))
+        prepare_window(window)
+        preview = QTimer(window)
+        t = window.wheat_tab
+        try:
+            window.resize(1000, 600)
+            window.show()
+            window._cancel_auto_connect()
+            registration = window.tag_source.registration
+            registration.name.setText(person["display_name"])
+            registration.submit()
+            assert pump(lambda: t._person == person, 10)
+            t._append_capture_log = Mock()
+            t._save_root = t._save_dir = folder / "photos"
+            t.lbl_save_dir.setText(str(t._save_root))
+            t.cb_rotate.setCurrentIndex(t.cb_rotate.findData(0))
+            frame = card()
+            cv2.putText(frame, "TEST - NO TAG", (165, 280), cv2.FONT_HERSHEY_SIMPLEX,
+                        2.0, (70, 70, 70), 3)
+            stream = SimulatedStream(t, frame)
+            t._update_button_states(streaming=True)
+            t.btn_stream.setText("停止采集")
+            t._show_preview_frame(frame)
+            t.btn_prefix_custom.click()
+            t.le_population.setText("试验群体 A")
+            t.le_prefix.setText("样品-001")
+            settle(app)
+            check_control_width(t)
+            for widget in (t.le_population, t.le_prefix, t.spike_panel.btn_start,
+                           t.btn_prefix_qr, t.btn_prefix_manual, t.btn_prefix_custom):
+                if not widget.isVisible() or widget.width() < widget.minimumSizeHint().width():
+                    raise RuntimeError(f"自定义材料输入控件被裁切 {widget.accessibleName()}")
+            save_layout(window, output / f"custom-entry-scale{scale}.png", 1000, 600)
+            t.spike_panel.btn_start.click()
+            assert pump(t.btn_snap.isEnabled, 10)
+            t.btn_snap.click()
+            assert pump(lambda: not t._pending() and t.spike_panel.workflow.saved_count == 1, 15)
+            assert (t._save_dir / "样品-001_Rep1_front.png").is_file()
+            assert not window.reporter.outbox.pending() and lab.actions == ["people"]
+            window.resize(1366, 768)
+            for theme in ("light", "dark", "classic"):
+                if theme != window.appearance:
+                    assert window.set_appearance(theme)
+                settle(app)
+                assert t.btn_prefix_custom.isChecked() and t.btn_snap.isEnabled()
+                save_layout(window, output / f"custom-{theme}-scale{scale}.png", 1366, 768)
+            assert window.set_appearance("light")
+            with patch("PyQt6.QtWidgets.QMessageBox.question",
+                       return_value=QMessageBox.StandardButton.Yes):
+                t.spike_panel.btn_reset.click()
+            window.resize(1000, 600)
+            t.btn_prefix_qr.click()
+            stream.frame = card("P123")
+            preview.timeout.connect(lambda: t._show_preview_frame(stream.frame))
+            preview.start(100)
+            assert pump(lambda: t.auto.retrying, 15)
+            settle(app)
+            save_layout(window, output / f"qr-retry-scale{scale}.png", 1000, 600)
+            assert pump(lambda: t.auto.matched() and t.btn_snap.isEnabled(), 15)
+            assert lab.actions == ["people", "tag", "tag"] and len(stream.shutters) == 1
+        finally:
+            preview.stop()
+            t._stream = None
+            window.close()
+            settle(app)
 
 
 def render_offline(app, output):

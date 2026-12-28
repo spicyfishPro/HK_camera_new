@@ -19,19 +19,19 @@ KINDS = {"wheat": "麦穗", "grain": "籽粒"}
 COLUMNS = 5
 
 
-def key(mode):
-    return f"capture/{mode}/reps"
+def key(mode, *, custom=False):
+    return f"capture/{mode}/custom_reps" if custom else f"capture/{mode}/reps"
 
 
-def preferred_reps(mode, settings):
-    return stored_reps(mode, settings) or DEFAULTS[mode]
+def preferred_reps(mode, settings, *, custom=False):
+    return stored_reps(mode, settings, custom=custom) or DEFAULTS[mode]
 
 
-def stored_reps(mode, settings):
+def stored_reps(mode, settings, *, custom=False):
     """没有主动设置过时，网站沿用原有的查询或批次默认值。"""
     if settings is None:
         return None
-    value = settings.value(key(mode), None)
+    value = settings.value(key(mode, custom=custom), None)
     if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 2:
         value = int(value)
     try:
@@ -97,7 +97,7 @@ class RepDialog(QDialog):
         root.addWidget(title)
         row = QHBoxLayout()
         row.setSpacing(6)
-        caption = QLabel("每行 Rep 数")
+        caption = QLabel("每份材料 Rep 数" if tab.custom_mode else "每行 Rep 数")
         column = QVBoxLayout()
         column.setSpacing(2)
         column.addWidget(caption)
@@ -107,7 +107,7 @@ class RepDialog(QDialog):
         self.minus = QPushButton("−")
         self.plus = QPushButton("+")
         self.amount = RepInput(str(tab.reps))
-        self.amount.setAccessibleName("每行 Rep 数")
+        self.amount.setAccessibleName(caption.text())
         self.amount.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.amount.setFixedSize(74, 44)
         self.amount.setStyleSheet("font-size:22px;padding:1px 3px;font-weight:600;")
@@ -134,7 +134,9 @@ class RepDialog(QDialog):
         self.summary.setWordWrap(True)
         root.addWidget(self.summary)
         active = tab.spike_panel.workflow.active
-        if tab._device and active and tab._qr_info:
+        if tab.custom_mode:
+            scope = "仅用于本机的自定义材料，不改变挂牌采集的 Rep 数和网站目标。"
+        elif tab._device and active and tab._qr_info:
             row = tab._qr_info
             unit = f"位置 {row.row_no}" if row.source_reference.get("kind") == "external" else f"第 {row.row_no} 行"
             scope = f"{unit}（{row.code}）同步到网站，后续行随首张照片同步。"
@@ -189,7 +191,7 @@ class RepDialog(QDialog):
                              else f"{n} 次重复，每次 1 张，共 {n} 张")
         notes = []
         if n < self.tab.reps and self.tab.spike_panel.workflow.active:
-            notes.append(f"Rep {n} 之后的照片仍会保留，不计入本行目标。")
+            notes.append(f"Rep {n} 之后的照片仍会保留，不计入当前目标。")
         self.note.setText("\n".join(notes))
         self.note.setVisible(bool(notes))
 
@@ -253,10 +255,10 @@ def set_reps(tab, total):
     if wf.active:
         storage = tab._row_storage
         if (not storage or storage.prefix != wf.prefix or storage.folder != tab._save_dir
-                or not tab._qr_info or tab._active_field_tag_code != tab._qr_info.code):
-            raise ValueError("请重新核对本行挂牌和保存目录")
+                or not tab._has_capture_identity()):
+            raise ValueError("请重新核对材料和保存目录")
         existing = storage.existing((r, s) for r in range(1, total + 1) for s in wf.sides)
-        if tab._device:
+        if tab._device and not tab.custom_mode:
             problem = tab._source_problem()
             if problem:
                 raise ValueError(problem)
@@ -274,7 +276,11 @@ def set_reps(tab, total):
         panel._show_collision("", ok=True)
         panel._rebuild_grid()
     tab.reps = total
-    tab._sync_rep_target = True
+    if tab.custom_mode:
+        tab._custom_reps = total
+    else:
+        tab._tag_reps = total
+        tab._sync_rep_target = True
     tab.gallery.target = total
     configure_panel(panel, total)
     if wf.active:
@@ -288,7 +294,7 @@ def set_reps(tab, total):
         tab.gallery.locate_current(position=(step.rep, step.side))
     if tab._capture_preferences is not None:
         prefs = tab._capture_preferences
-        prefs.setValue(key(tab.mode), total)
+        prefs.setValue(key(tab.mode, custom=tab.custom_mode), total)
         prefs.sync()
         if prefs.status() != prefs.Status.NoError:
             tab._status("Rep 数已修改，本机无法记住该设置", side=True)

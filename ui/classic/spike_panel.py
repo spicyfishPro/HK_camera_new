@@ -102,6 +102,7 @@ class SpikePanel(QGroupBox):
         self._start_busy: bool = False
         self._capture_busy = False
         self.automatic = False
+        self.custom = False
         self.locked = False
         self._completion_announced = False
         self._reset_timer = QTimer(self)
@@ -449,9 +450,10 @@ class SpikePanel(QGroupBox):
         if self.workflow.is_complete():
             self._show_collision("请在上方选择重拍位置。", ok=True)
 
-    def set_automatic(self, enabled):
-        if self.automatic != enabled:
+    def set_automatic(self, enabled, *, custom=False):
+        if self.automatic != enabled or self.custom != custom:
             self.automatic = enabled
+            self.custom = custom
             self.btn_start.setVisible(not enabled)
             self._refresh()
 
@@ -492,7 +494,8 @@ class SpikePanel(QGroupBox):
 
         cur = self.workflow.current_step()
         if cur is None and not self.workflow.active:
-            self.lbl_current.setText("等待预览自动识别挂牌" if self.automatic else "请手输挂牌号并点开始")
+            self.lbl_current.setText("等待预览自动识别挂牌" if self.automatic else
+                                     "请填写群体和材料并点开始" if self.custom else "请手输挂牌号并点开始")
             self.lbl_current.setStyleSheet("color: #aaa; font-size: 11px;")
         elif self.workflow.is_complete():
             self.lbl_current.setText(

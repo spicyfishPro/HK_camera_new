@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from PyQt6.QtCore import QObject, Qt, QTimer
+from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import QGraphicsView, QHBoxLayout, QLabel, QPushButton
 
 from core.retake_storage import Original
@@ -10,6 +11,23 @@ from .controls import InfoButton, button
 from .style import ON_PRIMARY
 
 HELP = "选中后回到取景区。按快门并保存成功后才会替换原图。"
+
+
+def reset_gallery(gallery):
+    """切换材料来源时同步清空两种布局，丢弃上一份的异步缩略图结果。"""
+    gallery.generation += 1
+    gallery.entries.clear()
+    gallery.cache.clear()
+    gallery._requested.clear()
+    gallery._load_queue.clear()
+    gallery.viewer.close()
+    gallery.viewer.token += 1
+    gallery.viewer.item.setPixmap(QPixmap())
+    gallery._follow = True
+    gallery._complete = False
+    gallery.folder, gallery.prefix, gallery.planting_entry_id = None, "", None
+    gallery.total = 0
+    gallery.current = (None, "")
 
 
 def outside(gallery, entry):
@@ -196,7 +214,7 @@ class PhotoAction(QObject):
                 t.auto.select_single(key, self.original)
                 v.close()
             else:
-                # 手输模式拍满后会自动清空输入框。再次查原挂牌，不能从文件名反推身份。
+                # 重新核对完成时保存的材料身份，不能从文件名反推身份。
                 v.close()
                 t.auto.reopen_manual(key, self.original)
         except (ValueError, OSError) as exc:
@@ -213,17 +231,17 @@ class PhotoAction(QObject):
 def retake_problem(tab, key, path, info, storage):
     """限制重拍只替换当前目录、田间行、Rep、视角、扩展名共同确定的主图。"""
     g = tab.gallery
-    if (not info or not storage or g.planting_entry_id != info.planting_entry_id
+    if (not info or not storage or g.planting_entry_id != getattr(info, "planting_entry_id", None)
             or g.prefix != storage.prefix or g.folder != storage.folder or tab.mode != g.mode
             or tab._save_dir != storage.folder or storage.photo_path(*key) != path):
-        return "请重新核对本行挂牌和照片目录"
+        return "请重新核对材料和照片目录"
     if (key[1] not in tab.spike_panel._side_keys
             or (tab._device and tab._person != info.photographer)):
         return "请核对拍摄人和照片位置"
     wf = tab.spike_panel.workflow
     if wf.active:
-        if tab._active_field_tag_code != info.code or wf.prefix != storage.prefix:
-            return "请先核对照片所属的挂牌"
+        if not tab._has_capture_identity() or wf.prefix != storage.prefix:
+            return "请先核对照片所属的材料"
         step = next((s for s in wf.steps() if (s.rep, s.side) == key), None)
         if step is None or step.status not in (StepStatus.PASSED, StepStatus.SKIPPED):
             return "请选择当前行已保存的位置"

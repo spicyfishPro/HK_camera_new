@@ -63,6 +63,7 @@ def _panel(previous, current):
     # 切换界面不等于启动采集。不可重新扫盘、改变原先的覆盖确认或开启另一轮。
     current.workflow = previous.workflow
     current.automatic = previous.automatic
+    current.custom = previous.custom
     current.locked = previous.locked
     current._completion_announced = previous._completion_announced
     current.btn_start.setVisible(not current.automatic)
@@ -109,17 +110,21 @@ class _Page:
             getattr(p, field).setText(old[field].text())
         p.cb_planting_location.setEditText(old["cb_planting_location"].currentText())
         p.le_prefix.setText(old["le_prefix"].text())
+        p.le_population.setText(old["le_population"].text())
         p.le_bearer_key.setText(old["le_bearer_key"].text())
-        p.btn_prefix_qr.setChecked(p.auto.enabled)
+        if p.custom_mode:
+            p.btn_prefix_custom.setChecked(True)
+        elif p.auto.enabled:
+            p.btn_prefix_qr.setChecked(True)
         if p._save_dir:
             p.lbl_save_dir.setText(str(p._save_dir))
             p.lbl_save_dir.setToolTip(str(p._save_dir))
             if classic and p._picked_directory:
                 p.lbl_save_dir.setStyleSheet("color: #d8d8d8;")
-        if p._qr_info is None:
+        if p.capture_info is None:
             p._draw_empty_identity()
         else:
-            p._draw_identity(p._qr_info)
+            p._draw_identity(p.capture_info)
         for i in range(old["lst_devices"].count()):
             p.lst_devices.addItem(QListWidgetItem(old["lst_devices"].item(i)))
         p.lst_devices.setCurrentRow(old["lst_devices"].currentRow())
@@ -190,7 +195,7 @@ def change_layout(window):
     focus = QApplication.focusWidget()
     editing_name = old_source.registration and focus is old_source.registration.name
     editing = next(((p, name) for p in (window.wheat_tab, window.grain_tab)
-                    for name in ("le_prefix", "le_bearer_key") if getattr(p, name) is focus), None)
+                    for name in ("le_prefix", "le_population", "le_bearer_key") if getattr(p, name) is focus), None)
     source = _source(old_source, window.classic, window.reporter)
     staged = []
     try:

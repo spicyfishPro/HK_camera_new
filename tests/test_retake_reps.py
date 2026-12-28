@@ -215,6 +215,53 @@ class RetakeRepTests(test_appearance.AppearanceFixture):
         self.assertTrue(wf.is_complete())
         self.assertEqual(len(stream.shutters), 2)
 
+    def test_custom_after_clear_checks_group_before_single_and_selected_retake(self):
+        w = self.register()
+        t = w.wheat_tab
+        stream = SimulatedStream(t, card())
+        t.btn_prefix_custom.click()
+        set_reps(t, 1)
+        t.le_population.setText("验证组")
+        t.le_prefix.setText("无挂牌-1")
+        t.spike_panel.btn_start.click()
+        wf = t.spike_panel.workflow
+        self.shoot(t, 1)
+        self.shoot(t, 2)
+        front = t._row_storage.photo_path(1, "front")
+        side = t._row_storage.photo_path(1, "side")
+        first, second = front.read_bytes(), side.read_bytes()
+        self.assertTrue(pump(lambda: not wf.active, 6))
+        t.le_population.setText("其他群体")
+        self.photo(t, 1, "side", enabled=False).close()
+        t.le_population.setText("验证组")
+        with patch.object(t, "_lookup_field_tag") as lookup:
+            self.choose(t, 1, "side")
+            lookup.assert_not_called()
+        self.assertEqual(t.capture_info.population_name, "验证组")
+        self.shoot(t, 2)
+        self.assertEqual(front.read_bytes(), first)
+        self.assertNotEqual(side.read_bytes(), second)
+        second = side.read_bytes()
+        self.assertTrue(pump(lambda: not wf.active, 6))
+        t.le_prefix.setText("无挂牌-1")
+        t.spike_panel.btn_start.click()
+        self.assertTrue(wf.is_complete())
+        self.assertFalse(t.btn_snap.isEnabled())
+        self.assertTrue(pump(lambda: t.banner.kind == "complete"))
+
+        def select():
+            dialog = self.app.activeModalWidget()
+            dialog.boxes[1, "front"].click()
+            dialog.confirm.click()
+
+        QTimer.singleShot(20, select)
+        t.banner.action.click()
+        self.assertEqual(len(stream.shutters), 3)
+        self.shoot(t, 2)
+        self.assertNotEqual(front.read_bytes(), first)
+        self.assertEqual(side.read_bytes(), second)
+        self.assertFalse(w.reporter.outbox.pending())
+
     def change(self, tab, n, *, restore=False, cancel=False):
         result = {}
         def operate():

@@ -7,6 +7,7 @@ import http.client
 import json
 import re
 import secrets
+import ssl
 import threading
 import time
 from datetime import datetime
@@ -21,6 +22,7 @@ from .enrollment import DeviceError, Enrollment
 
 API_PREFIX = "/seed-inventory/api/v1/capture-device/"
 STUDENT_BASE = 1 << 40
+TRANSIENT_TAG_HTTP = frozenset({408, 500, 502, 503, 504})
 
 
 # SHA-256 of the site's raw public verification key. Key rotation requires
@@ -53,6 +55,9 @@ def _post(action, body):
             headers={"Content-Type": "application/json", "Accept": "application/json"},
         )
         res = conn.getresponse()
+        # 网关暂时不可用时可能只返回 HTML。查码仅依据状态码重试，不解析错误页。
+        if action == "tag" and res.status in TRANSIENT_TAG_HTTP:
+            return res.status, {}
         raw = res.read(524289)
         if len(raw) > 524288 or res.headers.get_content_type() != "application/json":
             raise DeviceError("平台响应异常，请检查网络。")
@@ -286,12 +291,16 @@ class DeviceClient:
             )
         try:
             status, result = self._transport(action, body)
-        except (TimeoutError, ConnectionError, http.client.IncompleteRead):
+        except (OSError, http.client.IncompleteRead) as exc:
+            if action == "tag" and not isinstance(exc, ssl.SSLError):
+                raise DeviceError("挂牌连接中断或超时。", reason="tag_transport") from None
             if action == "tag":
-                raise DeviceError("挂牌连接中断或超时，请检查网络后重新核验。", reason="tag_transport") from None
+                raise DeviceError("挂牌服务安全连接失败，请检查系统时间和网络。") from None
             raise DeviceError("无法连接平台，待同步记录已保留。") from None
-        except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        except (http.client.HTTPException, ValueError, RecursionError):
             raise DeviceError("无法连接平台，待同步记录已保留。") from None
+        if action == "tag" and status in TRANSIENT_TAG_HTTP:
+            raise DeviceError(f"挂牌服务暂不可用（HTTP {status}）。", reason="tag_unavailable")
         if not isinstance(result, dict):
             raise DeviceError("平台响应异常。")
         if status == 200:
@@ -312,7 +321,8 @@ class DeviceClient:
             "clock": "设备时间与平台相差过大，请校准电脑时间。",
             "person_changed": "登记人信息已变化，请重新输入姓名。",
             "not_found": "未找到该挂牌，或材料已停用。",
-            "throttled": "设备请求过于频繁，稍后将自动重试。",
+            "throttled": ("挂牌请求过于频繁，请稍后重新核验。" if action == "tag"
+                          else "设备请求过于频繁，稍后将自动重试。"),
         }
         raise DeviceError(
             messages.get(str(reason), f"平台暂未接受请求（HTTP {status}）。"),

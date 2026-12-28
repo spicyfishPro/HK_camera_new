@@ -130,7 +130,7 @@ class CaptureMetadata:
     capture_id: str
     captured_at: str
     accession_no: str
-    prefix_source: Literal["manual", "qr"]
+    prefix_source: Literal["manual", "qr", "custom"]
     field_tag_code: str | None
     mode: Literal["wheat", "grain"]
     workflow_active: bool

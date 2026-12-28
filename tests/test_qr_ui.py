@@ -293,6 +293,34 @@ class QrUiTests(unittest.TestCase):
         self.assertTrue(reply.aborted)
         self.assertTrue(reply.deleted)
 
+    def test_qt_network_retry_only_for_temporary_online_errors(self):
+        from qr_frames import card, feed
+        from test_capture_ui import pump
+        t = self.widget
+        self._select_qr_mode()
+        t.show()
+        t.le_bearer_key.setText("test-key")
+        with tempfile.TemporaryDirectory() as root, patch.object(t, "_request_field_tag_api") as api:
+            t._save_root = t._save_dir = Path(root)
+            feed(t, card("P1"))
+            reply = _FakeReply(0, error=QNetworkReply.NetworkError.HostNotFoundError)
+            t._on_field_tag_reply_finished(t._qr_request_id, reply)
+            self.assertTrue(t.auto.retrying)
+            feed(t, card("P1"))
+            self.assertEqual(api.call_count, 1)
+            t.auto._retry_at = 0
+            feed(t, card("P1"))
+            self.assertEqual(api.call_count, 2)
+            t._on_field_tag_reply_finished(t._qr_request_id, _FakeReply(200, json.dumps(tag_payload()).encode()))
+            self.assertTrue(pump(lambda: t.auto.matched()))
+            self.assertFalse(t.auto.retrying)
+            self.assertFalse(t._stream.shutters)
+            feed(t, card("P2"))
+            t._on_field_tag_reply_finished(t._qr_request_id, _FakeReply(404))
+            self.assertFalse(t.auto.retrying)
+            feed(t, card("P2"))
+            self.assertEqual(api.call_count, 3)
+
     def test_outline_uses_five_second_timer_and_clears(self):
         points = np.array(
             [[1, 1], [10, 1], [10, 10], [1, 10]], dtype=float

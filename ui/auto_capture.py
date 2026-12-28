@@ -8,7 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 from PyQt6.QtCore import QObject, QEvent, Qt, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QAbstractSpinBox, QLineEdit
 
-from core.capture_storage import prepare_row_storage, StorageError
+from core.capture_storage import prepare_row_storage, StorageError, verify_custom_storage
+from core.custom_material import CustomMaterial, material_text
 from core.retake_storage import Original
 from .capture_status import RetakeDialog, identity, pending_positions
 from .controls import InfoButton
@@ -20,6 +21,8 @@ from .photo_actions import retake_problem
 
 class AutoCapture(QObject):
     _inspected = pyqtSignal(int, object, object, str)
+    # 首轮的快速补查仍在 10 秒内结束。后续只在新预览帧核对同一挂牌后重试。
+    RETRY_DELAYS = (2, 5, 10)
 
     def __init__(self, tab):
         super().__init__(tab)
@@ -44,6 +47,8 @@ class AutoCapture(QObject):
         self.declined = None
         self.error = self.scan_error = ""
         self._rejected = None
+        self._retry_at = None
+        self._retry_count = 0
         self._last_frame = self._last_read = 0.0
         self._saw_tag = False
         self.bind_view()
@@ -120,6 +125,7 @@ class AutoCapture(QObject):
         self._last_frame = self._last_read = 0.0
         self._saw_tag = False
         self.info = self.expected = self.declined = self._rejected = None
+        self._reset_retry()
         self.error, self.scan_error = "", reason
         if self._dialog:
             self._dialog.reject()
@@ -147,6 +153,8 @@ class AutoCapture(QObject):
         if not self.enabled or not tab.isVisible() or tab._shutting_down or not tab._stream:
             return
         code = result.code if result else None
+        if self.retrying and code != (self._rejected or tab._qr_request_code):
+            self._reset_retry()
         if tab._qr_request_pending and code != tab._qr_request_code:
             tab._invalidate_qr_request()
         self.scan_error = problem
@@ -165,19 +173,25 @@ class AutoCapture(QObject):
             if self._dialog:
                 self._dialog.reject()
         else:
-            self._reconcile()
+            self._reconcile(new_frame=True)
         tab._refresh_capture_capacity()
 
-    def _reconcile(self):
-        """唯一稳定码才预查；一次识别期间同一挂牌最多查询一次。"""
+    def _reconcile(self, *, new_frame=False):
+        """唯一稳定码才预查。暂时性网络错误经过退避后才能再次查询。"""
         tab = self.tab
         code = self.scanner.stable
         if not code or tab._shutting_down or not tab.isVisible() or not self.enabled:
             return
         if self.expected and code != self.expected:
             return
-        if self._rejected == code or tab._qr_request_pending or self._inspection is not None:
+        if tab._qr_request_pending or self._inspection is not None:
             return
+        if self._rejected == code:
+            if not new_frame or self._retry_at is None or time.perf_counter() < self._retry_at:
+                return
+            self._retry_at = None
+        elif self._rejected:
+            self._reset_retry()
         if self._rejected:
             self.error, self._rejected = "", None
         if self.wf.active and not self.panel.locked and tab._active_field_tag_code != code:
@@ -247,11 +261,33 @@ class AutoCapture(QObject):
     def resolved(self, info):
         if self.scanner.stable != info.code or not self.tab.isVisible():
             return
+        self._reset_retry()
         self.info = info
         self._reconcile()
         self.render()
 
-    def reject(self, code, problem):
+    @property
+    def retrying(self):
+        return self._retry_count > 0
+
+    def _reset_retry(self):
+        if self._retry_at is not None:
+            self.error, self._rejected = "", None
+        self._retry_at = None
+        self._retry_count = 0
+
+    def reject(self, code, problem, *, retryable=False):
+        if (retryable and self.enabled and not self.tab._offline and code
+                and self.scanner.stable == code and self._retry_count < len(self.RETRY_DELAYS)):
+            delay = self.RETRY_DELAYS[self._retry_count]
+            self._retry_count += 1
+            self._retry_at = time.perf_counter() + delay
+            problem = (f"{problem} 保持挂牌入镜，{delay} 秒后自动重试"
+                       f"（{self._retry_count}/{len(self.RETRY_DELAYS)}）。")
+        else:
+            if retryable and self._retry_count >= len(self.RETRY_DELAYS):
+                problem += " 自动重试已结束，请检查网络后点「重新核验」。"
+            self._reset_retry()
         self._rejected, self.error = code, problem
         self.info = None
         self.render()
@@ -273,6 +309,7 @@ class AutoCapture(QObject):
                 # 快门核验期间主动暂停预览解码。取流仍新鲜时只撤销识别置信度，
                 # 同一来源、同一挂牌的已完成查询可在重新连续识别后复用。
                 self.scanner.reset()
+                self._reset_retry()
                 self._drop_inspection()
                 if self.tab._qr_request_pending:
                     self.tab._invalidate_qr_request()
@@ -313,6 +350,17 @@ class AutoCapture(QObject):
         if step.selected_retake != (original is not None):
             raise ValueError("重拍选择已经改变，请重新选择")
         options = dict(original=original, require_quality=True)
+        if self.tab.custom_mode:
+            # 仅按按下快门时已核对的归属写入，序号和格式不从输入框推断。
+            tab = self.tab
+            root, mode, info = tab._save_root, tab.mode, tab.capture_info
+            expected, device = tab._row_storage, tab._device
+
+            def confirm_custom():
+                device.check()
+                verify_custom_storage(root, info, mode, expected)
+
+            return dict(options, confirm_storage=confirm_custom)
         if not self.enabled:
             return options
         if not self.matched():
@@ -393,16 +441,24 @@ class AutoCapture(QObject):
         if self.wf.active:
             if self.enabled and not self.matched():
                 return "请将本行挂牌放回取景区，等待识别"
-            return retake_problem(t, key, path, t._qr_info, t._row_storage)
+            return retake_problem(t, key, path, t.capture_info, t._row_storage)
         if self.enabled or not self.last_manual:
-            return "请先核对照片所属的挂牌"
+            return "请先核对照片所属的材料"
         info, storage = self.last_manual
-        if t.le_prefix.text().strip() not in ("", info.code):
+        if isinstance(info, CustomMaterial):
+            if (not t.custom_mode or material_text(t.le_population.text()) != info.population_name
+                    or material_text(t.le_prefix.text()) not in ("", info.accession_no)):
+                return "请先核对照片所属的群体和材料"
+        elif t.custom_mode or t.le_prefix.text().strip() not in ("", info.code):
             return "请先核对正在输入的挂牌"
         return retake_problem(t, key, path, info, storage)
 
     def reopen_manual(self, key, original):
         info, _ = self.last_manual
+        if isinstance(info, CustomMaterial):
+            self.tab.le_prefix.setText(info.accession_no)
+            self.tab._start_custom_material(reopening=(info, key, original))
+            return
         self.reopening = (self.tab._qr_request_id + 1, info, key, original)
         self.tab.le_prefix.setText(info.code)
         self.tab._on_workflow_start_requested()
@@ -468,7 +524,7 @@ class AutoCapture(QObject):
         session = self.wf.session_id
         self.panel._reset_timer.stop()
         dialog_type = ClassicRetakeDialog if tab.classic else RetakeDialog
-        dialog = self._dialog = dialog_type(tab, tab._qr_info, self.wf.steps())
+        dialog = self._dialog = dialog_type(tab, tab.capture_info, self.wf.steps())
         try:
             if not dialog.exec() or not dialog.positions():
                 return
@@ -527,7 +583,8 @@ class AutoCapture(QObject):
                 self._show("locked", "正在核对画面", "请保持位置，等待核对挂牌和质量。")
                 return
             if self.error:
-                self._show("error", "请核对挂牌与设置", self.error, "retry", "重新核验")
+                title = "等待自动重试" if self.retrying else "请核对挂牌与设置"
+                self._show("error", title, self.error, "retry", "重新核验")
                 return
             if not self._last_frame:
                 if self.scan_error:
@@ -573,21 +630,24 @@ class AutoCapture(QObject):
             if not self.matched():
                 self._show("reading", "正在核对保存位置", identity(self.info))
                 return
-        if not tab._qr_info:
+        if not tab.capture_info:
             self.bar.hide()
             return
         if self.present_single():
             return
-        row = f"第 {tab._qr_info.row_no} 行"
+        row = "自定义材料" if tab.custom_mode else f"第 {tab._qr_info.row_no} 行"
         progress = f"已保存 {wf.saved_count}/{len(wf.steps())}"
         if wf.is_complete() and not tab._pending():
             if self.enabled:
                 hint = "请换下一份材料。"
+            elif tab.custom_mode and self.panel.auto_reset_pending:
+                hint = "即将清空材料名称，群体名称保留。"
             elif self.panel.auto_reset_pending:
                 hint = "1.5 秒后自动重置。重置后可重新输入原挂牌号重拍。"
             else:
                 hint = "换料请点「重置」，也可选择位置重拍。"
-            self._show("complete", f"本行完成  {wf.saved_count}/{len(wf.steps())}", hint,
+            title = "本份完成" if tab.custom_mode else "本行完成"
+            self._show("complete", f"{title}  {wf.saved_count}/{len(wf.steps())}", hint,
                        "retake", "选择重拍位置")
         elif wf.current_step() is None or not tab.pipeline.can_accept(tab._estimated_capture_bytes()):
             self._show("locked", "正在保存", f"{progress}，请稍候。")

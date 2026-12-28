@@ -1,5 +1,6 @@
 """两页共用的常驻提示和按位置重拍对话框。"""
 from ..repetitions import add_positions
+from core.custom_material import CustomMaterial
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
@@ -22,6 +23,8 @@ def position(step):
 
 
 def identity(info):
+    if isinstance(info, CustomMaterial):
+        return f"{info.accession_no} · 群体 {info.population_name} · 仅本机"
     return f"{info.accession_no} · 第 {info.row_no} 行 · {info.code}"
 
 

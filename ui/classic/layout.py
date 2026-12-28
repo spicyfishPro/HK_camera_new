@@ -442,40 +442,41 @@ def _build_device_ops_group(self) -> QGroupBox:
 
 
 def _build_filename_group(self) -> QGroupBox:
-    gb = QGroupBox("田间行采集")
+    gb = QGroupBox("材料采集")
     lay = QGridLayout(gb)
     lay.setContentsMargins(8, 8, 8, 8)
     lay.setVerticalSpacing(6)
 
     row = 0
-    lay.addWidget(QLabel("挂牌来源:"), row, 0, 1, 3)
     source_buttons = QHBoxLayout()
     source_buttons.setSpacing(4)
-    self.btn_prefix_manual = QPushButton("手输挂牌号")
-    self.btn_prefix_qr = QPushButton("识别标签二维码")
-    self.btn_prefix_manual.setCheckable(True)
-    self.btn_prefix_qr.setCheckable(True)
+    self.btn_prefix_manual = QPushButton("手输挂牌")
+    self.btn_prefix_qr = QPushButton("扫码识别")
+    self.btn_prefix_custom = QPushButton("自定义材料")
     source_style = (
         "QPushButton:checked {"
         " background-color: #f29429; color: #1a1a1a;"
         " border: 1px solid #ffb45e; font-weight: 600;"
         "}"
     )
-    self.btn_prefix_manual.setStyleSheet(source_style)
-    self.btn_prefix_qr.setStyleSheet(source_style)
-    self.btn_prefix_manual.setChecked(True)
     self.prefix_source_group = QButtonGroup(self.btn_prefix_manual)
     self.prefix_source_group.setExclusive(True)
-    self.prefix_source_group.addButton(self.btn_prefix_manual)
-    self.prefix_source_group.addButton(self.btn_prefix_qr)
-    source_buttons.addWidget(self.btn_prefix_manual)
-    source_buttons.addWidget(self.btn_prefix_qr)
-    row += 1
+    for item in (self.btn_prefix_manual, self.btn_prefix_qr, self.btn_prefix_custom):
+        item.setCheckable(True)
+        item.setStyleSheet(source_style)
+        self.prefix_source_group.addButton(item)
+        source_buttons.addWidget(item)
+    self.btn_prefix_manual.setChecked(True)
     lay.addLayout(source_buttons, row, 0, 1, 3)
 
     row += 1
-    # 麦穗/籽粒都用工作流接管命名,前缀统一叫"品种前缀"
-    lay.addWidget(QLabel("挂牌编号:"), row, 0)
+    self.lbl_population = QLabel("群体")
+    self.le_population = QLineEdit()
+    lay.addWidget(self.lbl_population, row, 0)
+    lay.addWidget(self.le_population, row, 1, 1, 2)
+    row += 1
+    self.lbl_prefix = QLabel("挂牌编号")
+    lay.addWidget(self.lbl_prefix, row, 0)
     self.le_prefix = QLineEdit()
     self.le_prefix.setPlaceholderText("如 PCJ1")
     lay.addWidget(self.le_prefix, row, 1, 1, 2)
@@ -494,7 +495,8 @@ def _build_filename_group(self) -> QGroupBox:
     self.le_bearer_key.setPlaceholderText("仅保存在本次运行内存中")
     lay.addWidget(self.le_bearer_key, row, 1, 1, 2)
     row += 1
-    lay.addWidget(QLabel("种植年份 / 地点:"), row, 0, 1, 3)
+    self.lbl_scope = QLabel("种植年份 / 地点:")
+    lay.addWidget(self.lbl_scope, row, 0, 1, 3)
     row += 1
     self.sp_planting_year = QSpinBox()
     self.sp_planting_year.setRange(1900, 2200)
@@ -841,6 +843,7 @@ def _build_image_process_tab(self) -> QWidget:
 
 
 def refresh_sync_status(self):
+    self.lbl_sync.show()
     local_failure = bool(self.reporter and self.reporter.failed_local)
     self.btn_sync_retry.setVisible(bool(self._device or not self._offline or local_failure))
     self.btn_sync_retry.setText("重试写入队列" if self._offline and not self._device else "重试同步")
@@ -855,7 +858,12 @@ def refresh_sync_status(self):
             if self.reporter.outbox.legacy_waiting():
                 error = (error + "\n" if error else "") + "旧版个人记录请在「设备授权」中补传"
             source = "本地查码" if self._offline else "联网查码"
-            message = f"{source} · 待同步 {count} 条 · 有网自动补传"
+            if self.custom_mode and not count and not error:
+                self.lbl_sync.hide()
+                self.btn_sync_retry.hide()
+                return
+            message = (f"挂牌记录待同步 {count} 条" if self.custom_mode
+                       else f"{source} · 待同步 {count} 条 · 有网自动补传")
             self.lbl_sync.setText(message + ("\n" + error if error else ""))
             self.lbl_sync.setToolTip(f"最近同步 {self.reporter.last_success or '—'}")
             return
@@ -928,7 +936,8 @@ def render(self):
             self._show("locked", "拍摄中 · 正在核对快门画面", "请保持位置，等待核对挂牌和质量。")
             return
         if self.error:
-            self._show("error", "无法采集 · 请核对挂牌与设置", self.error, "retry", "重新核验")
+            title = "等待自动重试" if self.retrying else "无法采集 · 请核对挂牌与设置"
+            self._show("error", title, self.error, "retry", "重新核验")
             return
         if not self._last_frame:
             if self.scan_error:
@@ -970,15 +979,17 @@ def render(self):
         if not self.matched():
             self._show("reading", "正在核对保存位置", identity(self.info))
             return
-    if not tab._qr_info:
+    if not tab.capture_info:
         self.bar.hide()
         return
     if self.present_single():
         return
-    who = identity(tab._qr_info)
+    who = identity(tab.capture_info)
     progress = f"已保存 {wf.saved_count}/{len(wf.steps())}"
     if wf.is_complete() and not tab._pending():
         hint = "请换下一份材料" if self.enabled else "请重置后输入下一张挂牌号"
+        if tab.custom_mode:
+            hint = "即将清空材料名称，群体名称保留" if self.panel.auto_reset_pending else "换料请点「重置」"
         self._show("complete", f"完成 · {who} · {progress}", f"{hint}。是否覆盖重拍？未选择时保留全部原图。",
                    "retake", "选择重拍位置")
     elif wf.current_step() is None or not tab.pipeline.can_accept(tab._estimated_capture_bytes()):

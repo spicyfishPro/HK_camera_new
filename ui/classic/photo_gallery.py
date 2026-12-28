@@ -36,7 +36,7 @@ from PyQt6.QtWidgets import (
     QStyle,
 )
 
-from ..photo_actions import PhotoAction, PhotoView, outside, photo_tip
+from ..photo_actions import PhotoAction, PhotoView, outside, photo_tip, reset_gallery
 from core.capture_pipeline import CaptureEvent, preview
 from core.photo_catalog import scan_material, ThumbnailCache
 
@@ -423,7 +423,7 @@ class PhotoGallery(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(4, 0, 4, 0)
         row = QHBoxLayout()
-        self.header = QLabel("当前田间行照片 — 开始采集后显示")
+        self.header = QLabel("当前材料照片 — 开始采集后显示")
         row.addWidget(self.header, 1)
         self.locate = QPushButton("定位当前")
         self.refresh = QPushButton("刷新")
@@ -488,16 +488,7 @@ class PhotoGallery(QWidget):
         ):
             return
         if context != (self.folder, self.prefix, self.mode, self.planting_entry_id):
-            self.generation += 1
-            self.entries.clear()
-            self.cache.clear()
-            self._requested.clear()
-            self._load_queue.clear()
-            self.viewer.close()
-            self.viewer.token += 1
-            self.viewer.item.setPixmap(QPixmap())
-            self._follow = True
-            self._complete = False
+            reset_gallery(self)
             self.folder, self.prefix, self.mode, self.planting_entry_id = context
         self.total, self.ext = total, ext.lower()
         self.rebuild()
@@ -579,7 +570,7 @@ class PhotoGallery(QWidget):
             e.state in ("failed", "capture_failed") for e in self.entries.values()
         )
         self.header.setText(
-            f"{'已完成田间行' if self._complete else '田间行'}：{self.prefix or '—'}    "
+            f"{'已完成材料' if self._complete else '材料'}：{self.prefix or '—'}    "
             f"已保存 {saved}    待保存 {pending}    失败 {failed}"
         )
         self.retry.setEnabled(any(e.state == "failed" for e in self.entries.values()))

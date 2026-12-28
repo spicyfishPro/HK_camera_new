@@ -258,22 +258,22 @@ def parse_accession_response(payload: bytes | bytearray | str) -> str:
     return accession
 
 
-def validate_windows_filename_segment(value: str) -> str:
+def validate_windows_filename_segment(value: str, *, label: str = "品种名") -> str:
     """验证字符串可安全作为一个 Windows 文件名段，不做自动替换。"""
     if not isinstance(value, str) or not value:
-        raise FieldTagError("品种名为空")
+        raise FieldTagError(f"{label}为空")
     if value in {".", ".."}:
-        raise FieldTagError("品种名不能是 . 或 ..")
+        raise FieldTagError(f"{label}不能是 . 或 ..")
     if value[-1] in {" ", "."}:
-        raise FieldTagError("品种名不能以空格或句点结尾")
+        raise FieldTagError(f"{label}不能以空格或句点结尾")
     if any(char in _WINDOWS_FORBIDDEN_CHARS or ord(char) < 32 for char in value):
-        raise FieldTagError("品种名包含 Windows 文件名禁用字符")
+        raise FieldTagError(f"{label}包含 Windows 文件名禁用字符")
     # Windows 对保留设备名的判断不区分大小写，并且扩展名前仍然保留。
-    stem = value.split(".", 1)[0].upper()
+    stem = value.split(".", 1)[0].rstrip(" ").upper().translate(str.maketrans("¹²³", "123"))
     if stem in _WINDOWS_RESERVED_NAMES:
-        raise FieldTagError("品种名是 Windows 保留名称")
+        raise FieldTagError(f"{label}是 Windows 保留名称")
     if len(value.encode("utf-16-le")) // 2 > 255:
-        raise FieldTagError("品种名超过 Windows 文件名长度限制")
+        raise FieldTagError(f"{label}超过 Windows 文件名长度限制")
     return value
 
 

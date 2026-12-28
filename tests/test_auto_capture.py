@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import socket
+import ssl
 import tempfile
 import threading
 import time
@@ -405,6 +407,148 @@ class ContinuousCapture(unittest.TestCase):
         self.assertEqual(self.lab.actions, ["tag"] * 3)
         self.assertIn("频繁", t.auto.error)
         self.assertFalse(t._tag_retry_timer.isActive())
+        self.assertFalse(self.stream.shutters)
+
+    def test_network_recovers_while_same_card_stays_in_view_without_pressing_retry(self):
+        t = self.open(online=True)
+        requests = []
+
+        def respond(action, body):
+            requests.append(json.loads(body)["data"])
+            if len(requests) <= 2:
+                raise socket.gaierror()
+            if len(requests) == 3:
+                return 503, {}
+            return self.lab.transport(action, body)
+
+        self.lab.client._transport = respond
+        self.see("P1", state="error", times=6)
+        self.assertEqual(len(requests), 2)
+        self.assertIn("2 秒后自动重试", t.banner.detail.text())
+        self.assertFalse(t.btn_snap.isEnabled())
+        feed(t, card("P1"), 4)
+        self.assertEqual(len(requests), 2)
+        t.auto._retry_at = time.perf_counter() - 1
+        t.auto.tick()
+        self.assertEqual(len(requests), 2)  # 没有新预览帧不能重试
+        self.see("P1", state="error", times=3)
+        self.assertEqual(len(requests), 3)
+        self.assertIn("5 秒后自动重试", t.banner.detail.text())
+        t.auto._retry_at = time.perf_counter() - 1
+        self.see("P1")
+        self.assertEqual(len(requests), 4)
+        self.assertEqual(len({req["nonce"] for req in requests}), 4)
+        self.assertFalse(t.auto.retrying)
+        self.assertFalse(self.stream.shutters)
+        self.assertEqual(t._active_field_tag_code, "P1")
+        self.shoot()
+
+    def test_timeout_retries_fresh_request_and_discards_late_old_response(self):
+        t = self.open(online=True)
+        entered = threading.Event()
+        both = threading.Event()
+
+        def respond(action, data):
+            if not both.is_set():
+                if entered.is_set():
+                    both.set()
+                entered.set()
+                self.gate.wait(10)
+                return 404, {"error": "not_found"}
+            return 200, self.rows[data["code"]]
+
+        self.lab.handler = respond
+        feed(t, card("P1"))
+        self.assertTrue(pump(entered.is_set))
+        t._tag_retry_timer.timeout.emit()
+        self.assertTrue(pump(both.is_set))
+        first, second = t._lookup_futures
+        before = t._qr_request_id
+        t._on_field_tag_request_timeout()
+        self.assertTrue(t.auto.retrying)
+        self.assertFalse(t._qr_request_pending)
+        self.assertFalse(t._tag_retry_timer.isActive())
+        t.auto._retry_at = time.perf_counter() - 1
+        self.see("P1")
+        self.assertGreater(t._qr_request_id, before)
+        self.assertFalse(first.done() or second.done())
+        self.gate.set()
+        self.assertTrue(pump(lambda: first.done() and second.done()))
+        self.app.processEvents()
+        self.assertEqual(t._active_field_tag_code, "P1")
+        self.assertFalse(t.auto.error)
+        self.assertEqual(self.lab.actions, ["tag", "tag", "tag"])
+        self.assertFalse(self.stream.shutters)
+
+    def test_service_outage_bounds_attempts_and_manual_retry_is_still_available(self):
+        t = self.open(online=True)
+        self.lab.handler = lambda *_: (502, {})
+        self.see("P1", state="error")
+        for n, delay in enumerate((2, 5, 10), 1):
+            self.assertEqual(len(self.lab.actions), n)
+            self.assertIn(f"{delay} 秒后自动重试", t.auto.error)
+            self.assertFalse(t._tag_retry_timer.isActive())
+            t.auto._retry_at = time.perf_counter() - 1
+            self.see("P1", state="error", times=4)
+        self.assertIn("自动重试已结束", t.auto.error)
+        self.assertFalse(t.auto.retrying)
+        feed(t, card("P1"), 6)
+        self.assertEqual(len(self.lab.actions), 4)
+        self.lab.handler = lambda _, data: (200, self.rows[data["code"]])
+        t.banner.action.click()
+        self.see("P1")
+        self.assertEqual(len(self.lab.actions), 5)
+        self.assertFalse(self.stream.shutters)
+
+    def test_backoff_cancelled_by_card_change_no_tag_or_manual_mode(self):
+        t = self.open(online=True)
+        seen = []
+
+        def respond(_, data):
+            seen.append(data["code"])
+            if data["code"] == "P1":
+                return 504, {}
+            return 200, self.rows[data["code"]]
+
+        self.lab.handler = respond
+        self.see("P1", state="error")
+        self.assertTrue(t.auto.retrying)
+        t.auto._retry_at = time.perf_counter() - 1
+        self.see("P2")
+        self.assertFalse(t.auto.retrying)
+        self.assertEqual(seen, ["P1", "P2"])
+        self.see("P1", state="error")
+        feed(t, card(), count=1)
+        self.assertFalse(t.auto.retrying)
+        self.see("P1", state="error")
+        self.assertTrue(t.auto.retrying)
+        t.btn_prefix_custom.click()
+        self.assertFalse(t.auto.retrying)
+        self.assertEqual(seen, ["P1", "P2", "P1", "P1"])
+        self.assertFalse(self.stream.shutters)
+
+    def test_non_transient_failures_and_manual_lookup_do_not_auto_retry(self):
+        t = self.open(online=True)
+        for status, error in [(401, "unauthorized"), (404, "not_found"), (429, "throttled"),
+                              (403, "person_changed"), (200, "malformed")]:
+            self.lab.handler = lambda *_: (status, {"error": error})
+            t.auto.invalidate()
+            self.see("P1", state="error", times=4)
+            self.assertFalse(t.auto.retrying)
+        self.assertEqual(len(self.lab.actions), 5)
+        self.lab.handler = Mock(side_effect=ssl.SSLCertVerificationError())
+        t.auto.invalidate()
+        self.see("P1", state="error", times=4)
+        self.assertFalse(t.auto.retrying)
+        t.btn_prefix_manual.click()
+        self.lab.handler = Mock(side_effect=ConnectionResetError())
+        t.le_prefix.setText("P1")
+        t.spike_panel.btn_start.click()
+        self.assertTrue(pump(lambda: not t._qr_request_pending))
+        self.assertFalse(t.auto.retrying)
+        self.assertFalse(t._tag_retry_timer.isActive())
+        self.lab.handler.assert_called_once()
+        self.assertFalse(self.wf.active)
         self.assertFalse(self.stream.shutters)
 
     def test_stale_lookup_on_new_card_no_request_loop_and_timeout(self):

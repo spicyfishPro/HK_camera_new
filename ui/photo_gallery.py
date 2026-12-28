@@ -45,9 +45,10 @@ from .style import (
     ACCENT, ACTIVE_BG, BORDER, DANGER, ERROR, ERROR_BG, INK, MUTED, ON_PRIMARY, PAPER,
     PROGRESS_BG, PROGRESS_TEXT, SUCCESS, SURFACE, canvas, color,
 )
-from .photo_actions import PhotoAction, PhotoView, outside, photo_tip
+from .photo_actions import PhotoAction, PhotoView, outside, photo_tip, reset_gallery
 from core.capture_pipeline import CaptureEvent, preview
 from core.photo_catalog import scan_material, ThumbnailCache
+from core.custom_material import CustomMaterial
 
 log = logging.getLogger(__name__)
 
@@ -218,7 +219,7 @@ class PositionList(QListView):
         super().__init__()
         self.gallery = gallery
         self.setObjectName("positionList")
-        self.setAccessibleName("本行照片，按采样重复和视角排列")
+        self.setAccessibleName("材料照片，按采样重复和视角排列")
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setStyleSheet("QListView { background: transparent; outline: none; border: none; }")
         self.setViewMode(QListView.ViewMode.IconMode)
@@ -502,10 +503,13 @@ class PhotoViewer(QDialog):
         path = e.raw_path if self.variant.currentIndex() else e.path
         ref = self.gallery.prefix
         tab = self.retake_control.tab
-        info = tab._qr_info if tab else None
+        info = tab.capture_info if tab else None
         if not info and tab and tab.auto.last_manual:
             info = tab.auto.last_manual[0]
-        if info and info.planting_entry_id == self.gallery.planting_entry_id:
+        if isinstance(info, CustomMaterial):
+            if info.accession_no == self.gallery.prefix:
+                ref = f"{info.accession_no}    群体 {info.population_name}"
+        elif info and info.planting_entry_id == self.gallery.planting_entry_id:
             ref = f"{info.global_material['name'] or info.accession_no}    第 {info.row_no} 行"
         label = f"{e.label}    {ref}"
         if e.state not in ("saved", "history"):
@@ -566,7 +570,7 @@ class PhotoGallery(QWidget):
         root.setSpacing(6)
         row = QHBoxLayout()
         row.setContentsMargins(4, 0, 0, 0)
-        self.heading = label("本行照片", "section")
+        self.heading = label("材料照片", "section")
         row.addWidget(self.heading, 1)
         self.collapse = button("", symbol="panel", role="tool", tip="收起照片栏")
         self.locate = button("", symbol="locate", role="tool", tip="定位当前")
@@ -578,7 +582,7 @@ class PhotoGallery(QWidget):
         for control in (self.locate, self.refresh, self.collapse):
             row.addWidget(control)
         root.addLayout(row)
-        self.heading.setToolTip("核对挂牌后显示本行照片")
+        self.heading.setToolTip("确认材料后显示照片")
         self.list = PositionList(self)
         self.model = PhotoListModel(self)
         self.list.setModel(self.model)
@@ -653,16 +657,7 @@ class PhotoGallery(QWidget):
         ):
             return
         if context != (self.folder, self.prefix, self.mode, self.planting_entry_id):
-            self.generation += 1
-            self.entries.clear()
-            self.cache.clear()
-            self._requested.clear()
-            self._load_queue.clear()
-            self.viewer.close()
-            self.viewer.token += 1
-            self.viewer.item.setPixmap(QPixmap())
-            self._follow = True
-            self._complete = False
+            reset_gallery(self)
             self.folder, self.prefix, self.mode, self.planting_entry_id = context
         self.total, self.ext = total, ext.lower()
         self.rebuild()
@@ -743,10 +738,10 @@ class PhotoGallery(QWidget):
         failed = sum(
             e.state in ("failed", "capture_failed") for e in self.entries.values()
         )
-        self.heading.setText("已拍完" if self._complete else "本行照片")
+        self.heading.setText("已拍完" if self._complete else "材料照片")
         self.heading.setToolTip(
             f"{self.prefix}\n已保存 {saved} 张，待保存 {pending} 张，失败 {failed} 张\n点击照片可查看或选择重拍本张"
-            if self.prefix else "核对挂牌后显示本行照片"
+            if self.prefix else "确认材料后显示照片"
         )
         # 写盘时不改变列表高度，避免连续抓拍时整列照片跳动。
         self.summary.setText(f"{failed} 张未保存" if failed else "")

@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
 
 from core import naming, wb_config
 from core.capture_storage import prepare_row_storage, StorageError
+from core.custom_material import CustomMaterial
 from core.acquisition_metadata import (
     CaptureMetadata,
     FrameSnapshot,
@@ -47,11 +48,12 @@ from core.field_tag_lookup import (
     parse_field_tag_response,
 )
 from core.offline_tags import OfflineTagDatabase
-from core.device_auth import DeviceError
+from core.device_auth import DeviceError, TRANSIENT_TAG_HTTP
 from core.field_tag_lookup import parse_field_tag_data
 from core.paths import CALIB_DIR as _CALIB_DIR, LOGS_DIR as _LOG_DIR, CAPTURE_LOG as _CAPTURE_LOG
 from core.quality import BRISQUEScorer, DEFAULT_THRESHOLD
 from .auto_capture import AutoCapture
+from .photo_actions import reset_gallery
 from . import repetitions
 from .classic import layout as classic_view
 from .capture_status import CaptureStatus, position
@@ -72,6 +74,7 @@ _BRISQUE_HISTORY_LEN = 10
 log = logging.getLogger(__name__)
 
 Mode = Literal["wheat", "grain"]
+PrefixSource = Literal["manual", "qr", "custom"]
 
 
 class _MiniMap(QWidget):
@@ -425,7 +428,7 @@ class CaptureWidget(QWidget):
     bearer_key_changed = pyqtSignal(str)
     tag_lock_changed = pyqtSignal()
     _device_tag_done = pyqtSignal(int, object)
-    _tag_transport_failed = pyqtSignal(int, str)
+    _tag_transport_failed = pyqtSignal(int, str, bool)
     # 手动设备操作接管后，取消主窗口尚未执行的启动自动流程。
     device_control_requested = pyqtSignal()
 
@@ -438,6 +441,8 @@ class CaptureWidget(QWidget):
         self._capture_preferences = preferences
         stored_target = repetitions.stored_reps(mode, preferences)
         self.reps = stored_target or repetitions.DEFAULTS[mode]
+        self._tag_reps = self.reps
+        self._custom_reps = repetitions.preferred_reps(mode, preferences, custom=True)
         self._sync_rep_target = stored_target is not None
         self.reporter = reporter
         self._device = getattr(reporter, 'device', None)
@@ -446,6 +451,7 @@ class CaptureWidget(QWidget):
         self._picked_directory = False
         self._report_context = None
         self._qr_info = None
+        self._custom_info: CustomMaterial | None = None
         self._offline = False
         self._tag_db: OfflineTagDatabase | None = None
         self._offline_photographer_id: int | None = None
@@ -465,8 +471,8 @@ class CaptureWidget(QWidget):
         self._pipeline_event.connect(self._on_pipeline_event)
         self._capture_attempts = {}
         self._outstanding = set()
-        # 取消 Future 不能中断已发出的 HTTPS。保留第二个槽给新挂牌或一次补查。
-        self._lookup_pool = ThreadPoolExecutor(2, thread_name_prefix="capture-tag")
+        # 取消 Future 无法中断已发出的 HTTPS。首轮和补查同时卡住时，换牌或退避重试仍能发出。
+        self._lookup_pool = ThreadPoolExecutor(3, thread_name_prefix="capture-tag")
         self._lookup_futures = []
         self._tag_retry = None
         self._tag_transport_errors = 0
@@ -482,7 +488,7 @@ class CaptureWidget(QWidget):
         self._capacity_timer.timeout.connect(self._refresh_capture_capacity)
         self._capacity_timer.start()
         self._latest_preview_bgr: Optional[np.ndarray] = None
-        self._prefix_source: Literal["manual", "qr"] = "manual"
+        self._prefix_source: PrefixSource = "manual"
         self._active_field_tag_code: Optional[str] = None
         self._row_storage = None
         self._qr_request_code: Optional[str] = None
@@ -684,7 +690,7 @@ class CaptureWidget(QWidget):
         self.settings_button.setText(text)
         self.settings_button.setAccessibleName(text)
         set_symbol(self.settings_button, "close" if checked else "settings", INK, 17)
-        self.settings_button.setToolTip("显示挂牌与拍摄进度" if checked else "相机参数、图像处理与设备连接")
+        self.settings_button.setToolTip("显示材料与拍摄进度" if checked else "相机参数、图像处理与设备连接")
         if not checked:
             self.view.setFocus()
 
@@ -737,26 +743,32 @@ class CaptureWidget(QWidget):
         row = QHBoxLayout(choice)
         row.setContentsMargins(3, 3, 3, 3)
         row.setSpacing(2)
-        self.btn_prefix_manual = button("手输挂牌", symbol="edit", role="segment")
-        self.btn_prefix_qr = button("扫码识别", symbol="qr", role="segment")
+        self.btn_prefix_manual = button("手输挂牌", role="segment")
+        self.btn_prefix_qr = button("扫码识别", role="segment")
+        self.btn_prefix_custom = button("自定义材料", role="segment")
         self.prefix_source_group = QButtonGroup(self.btn_prefix_manual)
         self.prefix_source_group.setExclusive(True)
-        for item in (self.btn_prefix_qr, self.btn_prefix_manual):
+        for item in (self.btn_prefix_qr, self.btn_prefix_manual, self.btn_prefix_custom):
             item.setCheckable(True)
             self.prefix_source_group.addButton(item)
             row.addWidget(item, 1)
         self.btn_prefix_manual.setChecked(True)
         body.addWidget(choice)
         self.manual_entry = QWidget()
-        entry = QHBoxLayout(self.manual_entry)
+        entry = QGridLayout(self.manual_entry)
         entry.setContentsMargins(0, 0, 0, 0)
+        entry.setHorizontalSpacing(8)
+        entry.setVerticalSpacing(7)
+        self.lbl_population = label("群体")
+        self.le_population = QLineEdit()
+        self.lbl_prefix = label("材料")
         self.le_prefix = QLineEdit()
-        self.le_prefix.setAccessibleName("挂牌编号")
-        self.le_prefix.setPlaceholderText("输入挂牌编号，回车开始")
-        self.le_prefix.setToolTip("如 PCJ1。回车与点击开始相同，核对挂牌后才可抓拍。")
-        self.le_prefix.returnPressed.connect(self.spike_panel.btn_start.click)
-        entry.addWidget(self.le_prefix, 1)
-        entry.addWidget(self.spike_panel.btn_start)
+        entry.addWidget(self.lbl_population, 0, 0)
+        entry.addWidget(self.le_population, 0, 1, 1, 2)
+        entry.addWidget(self.lbl_prefix, 1, 0)
+        entry.addWidget(self.le_prefix, 1, 1)
+        entry.addWidget(self.spike_panel.btn_start, 1, 2)
+        entry.setColumnStretch(1, 1)
         body.addWidget(self.manual_entry)
 
         keys = QHBoxLayout()
@@ -1203,6 +1215,17 @@ class CaptureWidget(QWidget):
         self.btn_prefix_qr.toggled.connect(
             lambda checked: self._set_prefix_source("qr") if checked else None
         )
+        self.btn_prefix_custom.toggled.connect(
+            lambda checked: self._set_prefix_source("custom") if checked else None
+        )
+        self.btn_prefix_custom.setToolTip("无挂牌时，手填群体和材料，仅保存在本机")
+        self.lbl_population.setBuddy(self.le_population)
+        self.lbl_prefix.setBuddy(self.le_prefix)
+        self.le_population.setAccessibleName("群体名称")
+        self.le_population.setPlaceholderText("输入群体名称")
+        self.le_population.setToolTip("用作群体文件夹名。拍完一份后保留，换群体时请修改。")
+        self.le_population.returnPressed.connect(self.le_prefix.setFocus)
+        self.le_prefix.returnPressed.connect(self.spike_panel.btn_start.click)
         self.le_bearer_key.textChanged.connect(self.bearer_key_changed.emit)
         self.le_bearer_key.textChanged.connect(self._key_changed)
 
@@ -1313,31 +1336,75 @@ class CaptureWidget(QWidget):
             self.le_bearer_key.blockSignals(blocked)
         self._key_changed()
 
-    def _set_prefix_source(self, source: Literal["manual", "qr"]) -> None:
-        if source not in ("manual", "qr"):
+    @property
+    def custom_mode(self):
+        return self._prefix_source == "custom"
+
+    @property
+    def capture_info(self):
+        return self._custom_info if self.custom_mode else self._qr_info
+
+    def _has_capture_identity(self):
+        if self.custom_mode:
+            storage = self._row_storage
+            return bool(self._custom_info and storage and self._active_field_tag_code is None
+                        and self._report_context is None and self._qr_info is None
+                        and storage.prefix == self._custom_info.accession_no == self.spike_panel.workflow.prefix
+                        and storage.folder == self._save_dir and storage.extension == self.cb_format.currentText().lower())
+        return bool(self._qr_info and self._active_field_tag_code == self._qr_info.code)
+
+    def _set_prefix_source(self, source: PrefixSource) -> None:
+        if source not in ("manual", "qr", "custom"):
             return
         if source != self._prefix_source:
             if self.tag_locked():
                 return
             self.auto.invalidate(release=True)
+            self.auto.last_manual = None
+            reset_gallery(self.gallery)
+            self.gallery.rebuild()
             self._prefix_source = source
+            self.reps = self._custom_reps if self.custom_mode else self._tag_reps
+            self.gallery.target = self.reps
+            repetitions.configure_panel(self.spike_panel, self.reps)
             self._status("", side=True)
-            self.spike_panel.set_automatic(source == "qr")
+            self.spike_panel.set_automatic(source == "qr", custom=self.custom_mode)
+            self._draw_empty_identity()
             self.auto.render()
-            self.view.setFocus()
+            self._update_prefix_source_controls()
+            self._restore_capture_focus()
+            self._refresh_sync_status()
+            self._refresh_capture_capacity()
+            return
         self._update_prefix_source_controls()
 
     def _update_prefix_source_controls(self) -> None:
         locked = self.tag_locked()
         qr_mode = self.auto.enabled
+        custom = self.custom_mode
         self.btn_prefix_manual.setEnabled(not locked)
         self.btn_prefix_qr.setEnabled(not locked)
+        self.btn_prefix_custom.setEnabled(not locked)
+        self.lbl_population.setVisible(custom)
+        self.le_population.setVisible(custom)
+        self.le_population.setEnabled(custom and not locked)
+        self.lbl_prefix.setVisible(self.classic or custom)
+        self.le_prefix.setAccessibleName("材料名称或编号" if custom else "挂牌编号")
+        self.le_prefix.setPlaceholderText("材料名称或编号" if custom else "输入挂牌编号，回车开始")
+        self.le_prefix.setToolTip("材料名称或编号将用作照片文件名。回车开始。" if custom
+                                  else "如 PCJ1。回车与点击开始相同，核对挂牌后才可抓拍。")
+        self.spike_panel.btn_start.setToolTip("确认群体和材料，从首个未拍位置开始" if custom
+                                             else "查询挂牌并定位到首个未拍位置")
         self.le_prefix.setEnabled(not locked and not qr_mode)
-        if not self.classic:
+        if self.classic:
+            self.lbl_prefix.setText("材料" if custom else "挂牌编号")
+            for widget in (self.lbl_scope, self.sp_planting_year, self.cb_planting_location):
+                widget.setVisible(not custom)
+        else:
             self.manual_entry.setVisible(not qr_mode and not self.spike_panel.workflow.active)
             if qr_mode:
                 self.manual_hint.hide()
-        personal = not self._device and not self._offline
+        personal = not self._device and not self._offline and not custom
         self.lbl_bearer_key.setVisible(bool(personal))
         self.le_bearer_key.setVisible(bool(personal))
         self.le_bearer_key.setEnabled(bool(personal and not locked))
@@ -1676,13 +1743,19 @@ class CaptureWidget(QWidget):
         if QApplication.applicationState() == Qt.ApplicationState.ApplicationActive:
             self.window().activateWindow()
         if not self.auto.enabled and not self.spike_panel.workflow.active and not self._qr_request_pending:
-            self.le_prefix.setFocus()
+            if self.custom_mode and not self.le_population.text().strip():
+                self.le_population.setFocus()
+            else:
+                self.le_prefix.setFocus()
         else:
             self.view.setFocus()
 
     def _sync_gallery_context(self) -> None:
         panel = self.spike_panel
         wf = panel.workflow if panel else None
+        if self.custom_mode and not (wf and wf.active):
+            # 草稿未核对归属，不能用它在上一个群体目录查找照片。
+            return
         prefix = wf.prefix if wf and wf.active else self.le_prefix.text().strip()
         total = wf.total if wf and wf.active else 0
         self.gallery.set_context(self._save_dir, prefix, self.mode, total,
@@ -1696,7 +1769,7 @@ class CaptureWidget(QWidget):
         can_take = self.pipeline.can_accept(self._estimated_capture_bytes())
         panel = self.spike_panel
         wf = panel.workflow if panel else None
-        has_step = bool(wf and wf.active and self._qr_info and self._active_field_tag_code and wf.current_step() is not None)
+        has_step = bool(wf and wf.active and self._has_capture_identity() and wf.current_step() is not None)
         self.btn_snap.setEnabled(self.camera.is_connected() and not self._snap_in_flight
                                  and not self._closing and can_take and has_step and self.auto.allowed())
         if self.classic:
@@ -1759,7 +1832,7 @@ class CaptureWidget(QWidget):
             hint.present("error", "保存失败，已暂停抓拍", self._save_failure_detail())
         elif not self.camera.is_connected():
             if wf.active:
-                hint.present("waiting", "等待连接相机", "连接相机后可继续拍摄本行。")
+                hint.present("waiting", "等待连接相机", "连接相机后可继续拍摄。")
             else:
                 hint.hide()  # 开机取景区已有连接提示和设备管理入口。
         elif self._qr_request_pending:
@@ -1767,10 +1840,14 @@ class CaptureWidget(QWidget):
         elif self._snap_in_flight:
             hint.present("locked", "正在检查质量", "请暂时保持当前位置。")
         elif not can_take or (wf.active and wf.current_step() is None):
-            hint.present("locked", "正在保存", "等待本行照片保存完成。")
+            hint.present("locked", "正在保存", "等待照片保存完成。")
+        elif wf.active and self._custom_info:
+            hint.present("ready", "自定义材料已就绪", self._position_prompt(wf), position_text=True)
         elif wf.active and self._qr_info:
             hint.present("ready", f"第 {self._qr_info.row_no} 行已就绪",
                          self._position_prompt(wf), position_text=True)
+        elif self.custom_mode:
+            hint.hide()  # 说明已在输入框下方，给小窗口留出目录选择空间。
         else:
             hint.present("waiting", "等待挂牌", "输入挂牌号后按回车或点「开始」。")
 
@@ -1778,7 +1855,7 @@ class CaptureWidget(QWidget):
         if (not self.auto.allowed() or QApplication.activeModalWidget() is not None
                 or QApplication.activePopupWidget() is not None):
             return
-        if self._device or self.auto.enabled:
+        if self._device or self.auto.enabled or self.custom_mode:
             problem = self._source_problem()
             if problem:
                 if self.auto.enabled:
@@ -1799,8 +1876,9 @@ class CaptureWidget(QWidget):
         panel = self.spike_panel
         wf = panel.workflow if panel else None
         active = bool(wf and wf.active)
-        if not active or self._qr_info is None or self._active_field_tag_code != self._qr_info.code:
-            self._err("请先扫码或输入挂牌号，确认田间行并开始采集")
+        if not active or not self._has_capture_identity():
+            self._err("请先确认群体和材料并开始采集" if self.custom_mode
+                      else "请先扫码或输入挂牌号，确认田间行并开始采集")
             return
         step = wf.current_step() if active else None
         if active and step is None:
@@ -2125,7 +2203,7 @@ class CaptureWidget(QWidget):
         return CaptureMetadata(
             capture_id=CaptureMetadata.new_capture_id(),
             captured_at=frame_snapshot.metadata.received_at,
-            accession_no=self._qr_info.accession_no,
+            accession_no=self.capture_info.accession_no,
             prefix_source=self._prefix_source,
             field_tag_code=self._active_field_tag_code,
             planting=self._planting_snapshot(),
@@ -2170,11 +2248,11 @@ class CaptureWidget(QWidget):
         )
 
     def _planting_snapshot(self):
-        snapshot = self._qr_info.snapshot()
+        snapshot = self.capture_info.snapshot()
         if self._device:
             snapshot["authorized_device_id"] = self._device.device_id
             snapshot["attribution"] = "self_reported"
-        if self._offline:
+        if self._offline and not self.custom_mode:
             snapshot["offline_exported_at"] = self._tag_db.exported_at.isoformat()
         return snapshot
 
@@ -2320,7 +2398,9 @@ class CaptureWidget(QWidget):
 
     def _prompt_save_dir(self) -> bool:
         start = str(self._save_root or self._save_dir or '')
-        d = QFileDialog.getExistingDirectory(self, "选择种植表保存根目录（自动创建群体子目录）", start)
+        title = ("选择保存根目录（自动创建「自定义材料」和群体子目录）" if self.custom_mode
+                 else "选择种植表保存根目录（自动创建群体子目录）")
+        d = QFileDialog.getExistingDirectory(self, title, start)
         if not d:
             return False
         self._save_root = Path(d)
@@ -2924,6 +3004,8 @@ class CaptureWidget(QWidget):
             return
         if self._prefix_source == "manual":
             self._start_from_manual_tag()
+        elif self.custom_mode:
+            self._start_custom_material()
 
     def _source_problem(self):
         if self._device:
@@ -2933,8 +3015,10 @@ class CaptureWidget(QWidget):
                 return str(exc)
             if self._offline and not self._tag_db:
                 return self._tag_db_error or "请先选择本地挂牌库"
-            if not self._person or (self._qr_info and self._qr_info.photographer != self._person):
+            if not self._person or (self.capture_info and self.capture_info.photographer != self._person):
                 return "请在右上角输入完整姓名并登记拍摄人"
+        elif self.custom_mode:
+            return "请先确认设备授权并登记拍摄人"
         elif self._offline:
             if self._tag_db is None:
                 return self._tag_db_error or "请先选择离线挂牌库"
@@ -2966,11 +3050,22 @@ class CaptureWidget(QWidget):
             self._display_format(self._preferred_format)
         self._active_field_tag_code = None
         self._qr_info = None
+        self._custom_info = None
         self._row_storage = None
         self._report_context = None
         self._draw_empty_identity()
 
     def _draw_empty_identity(self):
+        if self.custom_mode:
+            message = ("请先在右上角登记拍摄人。" if not self._person
+                       else "仅保存在本机，不计入网站统计。回车开始。")
+            self.lbl_planting_info.setText(message)
+            if not self.classic:
+                self.material_info.set_details()
+                self.material_row.hide()
+                self.material_name.hide()
+                self.material_area.show()
+            return
         if self.classic:
             return classic_view.clear_identity(self)
         if self._device:
@@ -2994,6 +3089,43 @@ class CaptureWidget(QWidget):
         self.lbl_planting_info.setText(message)
         self.material_area.setVisible(bool(message))
 
+    def _start_custom_material(self, *, reopening=None):
+        """独立的本机采集入口。不会从查码失败回退到此处。"""
+        if (not self.custom_mode or self.tag_locked() or self._closing or self._shutting_down
+                or not self._check_tag_source()):
+            return
+        try:
+            person = self._person
+            info = CustomMaterial(self.le_population.text(), self.le_prefix.text(),
+                                  person["id"], person["display_name"])
+            if self._save_dir is None and not self._prompt_save_dir():
+                return
+            # 文件对话框会运行嵌套事件循环，返回后重新核对登记人和设备。
+            if (not self.custom_mode or self.tag_locked() or self._closing or self._shutting_down
+                    or not self._check_tag_source() or self._person != info.photographer):
+                return
+            storage = prepare_row_storage(self._save_root or self._save_dir, info=info,
+                                          mode=self.mode, extension=self.cb_format.currentText())
+            if reopening and (info != reopening[0] or storage.photo_path(*reopening[1]) != reopening[2].path):
+                raise StorageError("材料或保存位置已变化，请重新核对后再重拍。")
+            existing = storage.existing(self.spike_panel.positions())
+            self._clear_tag_identity()
+            self._custom_info = info
+            self.le_population.setText(info.population_name)
+            self.le_prefix.setText(info.accession_no)
+            self._use_storage(storage)
+            self._draw_identity(info)
+            if not self.spike_panel.start_with_prefix(storage.prefix, checked=True, existing=existing):
+                self._clear_tag_identity()
+                return
+            self._status("", side=True)
+            self._restore_capture_focus()
+            self._refresh_capture_capacity()
+            if reopening:
+                self.auto.select_single(reopening[1], reopening[2])
+        except (OSError, ValueError) as exc:
+            self.view.show_warning(str(exc), 6500)
+
     def _start_from_manual_tag(self):
         if self._qr_request_pending or self._shutting_down:
             return
@@ -3003,19 +3135,19 @@ class CaptureWidget(QWidget):
         try:
             code = normalize_field_tag_code(self.le_prefix.text())
         except FieldTagError:
-            self.view.show_warning("请输入挂牌编号，例如 PCJ1；不能仅凭材料编号开始", 5000)
+            self.view.show_warning("请输入挂牌编号，例如 PCJ1。没有挂牌请选「自定义材料」。", 5000)
             return
         self._qr_request_id += 1
         self._qr_request_code = code
         self._set_qr_request_pending(True)
         self._lookup_field_tag(self._qr_request_id, code)
 
-    def _on_qr_detection_failed(self, request_id: int, message: str) -> None:
+    def _on_qr_detection_failed(self, request_id: int, message: str, *, retryable=False) -> None:
         if request_id != self._qr_request_id or not self._qr_request_pending or self._shutting_down:
             return
         self._set_qr_request_pending(False)
         if self.auto.enabled:
-            self.auto.reject(self._qr_request_code, message)
+            self.auto.reject(self._qr_request_code, message, retryable=retryable)
         else:
             self._clear_tag_identity()
             self.view.show_warning(message, 5000)
@@ -3037,8 +3169,8 @@ class CaptureWidget(QWidget):
                     info = parse_field_tag_data(device.tag(code, person))
             except (DeviceError, FieldTagError) as exc:
                 if not self._shutting_down:
-                    if isinstance(exc, DeviceError) and exc.reason == "tag_transport":
-                        self._tag_transport_failed.emit(request_id, str(exc))
+                    if isinstance(exc, DeviceError) and exc.reason in ("tag_transport", "tag_unavailable"):
+                        self._tag_transport_failed.emit(request_id, str(exc), exc.reason == "tag_transport")
                     else:
                         self._qr_detection_failed.emit(request_id, str(exc))
             except Exception:
@@ -3054,7 +3186,7 @@ class CaptureWidget(QWidget):
             self._qr_timeout_request_id = request_id
             self._qr_timeout_timer.start(10_000)
             self._lookup_futures.append(self._lookup_pool.submit(lookup))
-            if not offline and self.auto.enabled:
+            if not offline and self.auto.enabled and not self.auto.retrying:
                 # 两次只读查码共享原有 10 秒期限。每次都由设备重新签名。
                 self._tag_retry = lookup
                 self._tag_retry_timer.start(4000)
@@ -3071,14 +3203,14 @@ class CaptureWidget(QWidget):
         log.warning("[%s] 挂牌查询未响应，补查一次 request=%s", self.mode, self._qr_request_id)
         self._lookup_futures.append(self._lookup_pool.submit(lookup))
 
-    def _on_tag_transport_failed(self, request_id, message):
+    def _on_tag_transport_failed(self, request_id, message, quick_retry):
         if request_id != self._qr_timeout_request_id or self._shutting_down:
             return
         self._tag_transport_errors += 1
-        if self._tag_retry is not None:
+        if quick_retry and self._tag_retry is not None:
             self._retry_current_tag()
         elif self._tag_transport_errors >= len(self._lookup_futures):
-            self._on_qr_detection_failed(request_id, message)
+            self._on_qr_detection_failed(request_id, message, retryable=True)
 
     def _request_field_tag_api(self, request_id: int, code: str) -> None:
         """发送固定端点请求；Bearer 不进入状态栏、异常文本或日志。"""
@@ -3100,7 +3232,6 @@ class CaptureWidget(QWidget):
 
     def _on_field_tag_request_timeout(self) -> None:
         request_id = self._qr_timeout_request_id
-        reply = self._qr_reply
         if (
             request_id is None
             or request_id != self._qr_request_id
@@ -3114,9 +3245,9 @@ class CaptureWidget(QWidget):
                     sum(not f.done() and not f.running() for f in self._lookup_futures))
         self._invalidate_qr_request()
         message = ("本地挂牌库读取超时，请检查磁盘和库文件。" if self._offline else
-                   "挂牌服务请求超时（10 秒），请检查网络后重试。")
+                   "挂牌服务请求超时（10 秒）。")
         if self.auto.enabled:
-            self.auto.reject(code, message)
+            self.auto.reject(code, message, retryable=not self._offline)
         else:
             self.view.show_warning(message, 5000)
 
@@ -3159,7 +3290,12 @@ class CaptureWidget(QWidget):
         if status != 200 or network_error != QNetworkReply.NetworkError.NoError:
             message = (self._field_tag_http_error(status) if status and status != 200
                        else self._field_tag_network_error(network_error))
-            self._on_qr_detection_failed(request_id, message)
+            errors = QNetworkReply.NetworkError
+            retryable = status in TRANSIENT_TAG_HTTP or (status in (0, 200) and network_error in (
+                errors.TimeoutError, errors.ConnectionRefusedError, errors.RemoteHostClosedError,
+                errors.HostNotFoundError, errors.TemporaryNetworkFailureError, errors.NetworkSessionFailedError,
+            ))
+            self._on_qr_detection_failed(request_id, message, retryable=retryable)
             return
 
         try:
@@ -3230,6 +3366,22 @@ class CaptureWidget(QWidget):
         self._draw_identity(info)
 
     def _draw_identity(self, info):
+        if isinstance(info, CustomMaterial):
+            if self.classic:
+                self.lbl_planting_info.setText(
+                    f"自定义材料 · 仅保存在本机\n群体 {info.population_name} · 拍摄人 {info.photographer_name}")
+            else:
+                self.material_area.show()
+                self.material_name.setText(info.accession_no)
+                self.material_name.show()
+                self.material_row.setText("仅本机")
+                self.material_row.show()
+                self.lbl_planting_info.setText(f"群体  {info.population_name}")
+                self.material_info.set_details((
+                    ("材料名称或编号", info.accession_no), ("群体", info.population_name),
+                    ("拍摄人", info.photographer_name), ("来源", "自定义材料，不计入网站统计"),
+                ))
+            return
         if self.classic:
             return classic_view.show_identity(self, info)
         population = info.planting_population['name'] if info.planting_population else '无群体'
@@ -3283,6 +3435,8 @@ class CaptureWidget(QWidget):
                 self.auto.invalidate(release=True)
             self.auto.render()
             self._clear_tag_identity()
+            if self.custom_mode:
+                self.le_prefix.clear()
             if self._deferred_bearer_key is not None:
                 value, self._deferred_bearer_key = self._deferred_bearer_key, None
                 self.set_bearer_key(value)
@@ -3299,15 +3453,21 @@ class CaptureWidget(QWidget):
         """全部 PASSED 后由 SpikePanel 发出 — 这里只做提示。"""
         self.gallery.mark_complete()
         if not self.auto.enabled:
-            if self._qr_info is not None and self._row_storage is not None:
-                self.auto.last_manual = self._qr_info, self._row_storage
-            self._status("✓ 本行采集已保存，1.5 秒后自动重置" if self.classic else "本行照片已保存", side=True)
+            if self.capture_info is not None and self._row_storage is not None:
+                self.auto.last_manual = self.capture_info, self._row_storage
+            if self.custom_mode:
+                self._status("本份材料已保存，群体名称将保留", side=True)
+            else:
+                self._status("✓ 本行采集已保存，1.5 秒后自动重置" if self.classic else "本行照片已保存", side=True)
 
     def _clear_prefix_after_workflow(self) -> None:
         """整轮工作流完成自动重置时清空品种前缀,防止下一品种忘改覆盖照片。"""
         self._clear_tag_identity()
         self.le_prefix.clear()
-        if self._prefix_source == "manual":
+        if self.custom_mode:
+            self.le_prefix.setFocus()
+            message = "请输入下一份材料。换群体时请修改群体名称。"
+        elif self._prefix_source == "manual":
             self.le_prefix.setFocus()
             message = "请输入下一张挂牌号再开始" if self.classic else "请输入下一张挂牌号。重拍可点击左侧照片。"
         else:

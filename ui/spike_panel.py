@@ -93,6 +93,7 @@ class SpikePanel(QGroupBox):
         self._capture_busy = False
         self._shutter_ready = False
         self.automatic = False
+        self.custom = False
         self.locked = False
         self._completion_announced = False
         self._reset_timer = QTimer(self)
@@ -419,9 +420,10 @@ class SpikePanel(QGroupBox):
             w.updateGeometry()
             w = w.parentWidget()
 
-    def set_automatic(self, enabled):
-        if self.automatic != enabled:
+    def set_automatic(self, enabled, *, custom=False):
+        if self.automatic != enabled or self.custom != custom:
             self.automatic = enabled
+            self.custom = custom
             self.btn_start.setVisible(not enabled)
             self._refresh()
 
@@ -464,8 +466,9 @@ class SpikePanel(QGroupBox):
             self._has_saved = bool(saved)
             themed(self.count, f"color: {SUCCESS};" if saved else "")
         if not active:
-            self.lbl_current.setText(f"每行 {self.reps} 次，每次拍 1 张。" if self._single_side
-                                     else f"每行 {self.reps} 穗，每穗先拍正面，再拍侧面。")
+            unit = "每份" if self.custom else "每行"
+            self.lbl_current.setText(f"{unit} {self.reps} 次，每次拍 1 张。" if self._single_side
+                                     else f"{unit} {self.reps} 穗，每穗先拍正面，再拍侧面。")
         elif self.workflow.single_retake:
             self.lbl_current.setText("")
         elif self.workflow.retaking:
