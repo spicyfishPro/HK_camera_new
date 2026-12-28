@@ -354,7 +354,14 @@ class DeviceUI(unittest.TestCase):
                     t.param_tabs.setCurrentIndex(i)
                     QTest.qWait(15)
                     area = t.param_tabs.currentWidget()
-                    self.assertTrue(area.isVisible())
+                    # macOS 首次展开滚动条时，内容宽度在下一轮布局才跟随视口。
+                    # 保留重排过程中的快门检查，设置页仅在布局完成后量宽。
+                    self.assertTrue(
+                        pump(lambda: area.isVisible() and
+                             area.widget().width() <= area.viewport().width(), timeout=1),
+                        f"tab={i}, visible={area.isVisible()}, "
+                        f"content={area.widget().width()}, viewport={area.viewport().width()}",
+                    )
                     self.assertLessEqual(area.widget().width(), area.viewport().width())
                     self.assertEqual(anchor, t.btn_snap.mapTo(t, QPoint()))
                 t.settings_button.click()
