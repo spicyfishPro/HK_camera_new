@@ -16,7 +16,7 @@ import numpy as np
 from .acquisition_metadata import CaptureMetadata, FrameSnapshot, save_bgr_atomic
 from .correction import CorrectionSnapshot
 from .field_tag_lookup import detect_field_tag_qr
-from .retake_storage import Original, replace_selected
+from .retake_storage import Original, RetakeRolledBack, replace_selected
 
 log = logging.getLogger(__name__)
 
@@ -408,6 +408,8 @@ class CapturePipeline:
         except Exception as exc:
             log.exception("capture save failed id=%s", job.id)
             with self._lock:
+                if isinstance(exc, RetakeRolledBack):
+                    record.job = replace(job, original=exc.original)
                 record.state = "failed"
                 record.message = str(exc)
                 self._emit(record)
