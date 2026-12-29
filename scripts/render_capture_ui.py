@@ -396,6 +396,9 @@ def render_offline(app, output):
             def snap_state(name, code, ready):
                 settle(app)
                 wait_for(code, ready)
+                # 刚切换的提示栏需要再处理一轮布局事件，小窗口的换行高度才会生效。
+                app.processEvents()
+                wait_for(code, ready)
                 tab.view.fit_to_window()
                 if not window.grab().save(str(output / f"auto-{name}-scale{scale}.png")):
                     raise RuntimeError("采集状态截图失败")
@@ -418,20 +421,25 @@ def render_offline(app, output):
             saved = []
 
             def choose():
-                dialog = app.activeModalWidget()
-                if dialog:
+                dialog = tab.auto._dialog
+                if dialog is not None and dialog.isVisible():
                     try:
                         dialog.boxes[2, "side"].click()
                         dialog.boxes[4, "front"].click()
                         app.processEvents()
-                        saved.append(dialog.grab().save(str(output / f"auto-picker-scale{scale}.png")))
+                        if dialog.isVisible() and dialog.positions() == {(2, "side"), (4, "front")}:
+                            saved.append(dialog.grab().save(str(output / f"auto-picker-scale{scale}.png")))
                     finally:
                         dialog.reject()
 
-            wait_for("P123", lambda: tab.auto._operation == "retake")
+            # 上一张截图写盘后，先等新帧确认挂牌，避免弹窗期间上一帧过期而被保护性关闭。
+            after_capture = time.perf_counter()
+            wait_for("P123", lambda: tab.auto.scanner._last >= after_capture
+                     and tab.auto._operation == "retake" and tab.auto.allowed())
             QTimer.singleShot(100, choose)
             tab.banner.action.click()
-            assert saved == [True]
+            assert saved == [True], f"重拍选择窗口截图失败，当前挂牌 {tab.auto.scanner.stable}"
+            assert len(stream.shutters) == 10 and workflow.is_complete()
         finally:
             preview.stop()
             window.wheat_tab._stream = None

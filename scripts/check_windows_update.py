@@ -43,6 +43,7 @@ BASELINES = {
     "3.0.2": "562c8a9a1b8de66a1857338b35b39dd0a08dd2b3152a78b1423f2a31096ef63e",
     "3.0.3": "1518f78738aea95cd8257578aee242bc540679dfe71a66251b605cf83165b583",
     "3.1": "5fb321d4a7add50c23d918ef31973984c72e5c50c33c83c74453d0d901846338",
+    "3.1.1": "ddef9dd90547bd100f05476d3d5aad49326f48a34f00a981d7dfdbffa1129158",
 }
 
 
@@ -216,6 +217,14 @@ def check(version: str, proof: bytes | None = None, *, public=False):
     outbox.set("device_model", "CI device")
     outbox.enqueue({"capture_id": "pending-test", "device_id": device.device_id},
                    DEVICE_PREFIX + device.device_id)
+    outbox.enqueue({"capture_id": "sent-test", "device_id": device.device_id},
+                   DEVICE_PREFIX + device.device_id)
+    outbox.update("sent-test", "sent")
+    # 只在本次验收临时库中还原 3.1.1 及更早版本的无索引状态。
+    rows = "SELECT rowid, id, payload, actor, owner, state, error FROM records ORDER BY rowid"
+    with outbox.connect() as db:
+        db.execute("DROP INDEX records_unsent")
+        original_rows = db.execute(rows).fetchall()
     pending = outbox.device_batch(device.device_id)
     assert len(pending) == 1
     database = write_tag_database(root / "field-tags-smoke.sqlite3", tag_payload())
@@ -275,7 +284,14 @@ def check(version: str, proof: bytes | None = None, *, public=False):
     assert installed_files(root) == installed_files(work / "signed")
     assert (root / MANIFEST).read_bytes() == (work / "signed" / MANIFEST).read_bytes()
     assert {path: file_hash(path) for path in tracked} == before
-    assert Outbox(outbox.path).device_batch(device.device_id) == pending
+    # 直接读库，避免测试程序自己初始化 Outbox 而掩盖新客户端没有迁移的问题。
+    with outbox.connect() as db:
+        assert db.execute(rows).fetchall() == original_rows
+        assert ("records_unsent", 1) in db.execute(
+            "SELECT name, partial FROM pragma_index_list('records')").fetchall()
+    assert outbox.device_batch(device.device_id) == pending
+    assert outbox.summary() == (1, "")
+    print("Upgraded legacy queue, verified partial index and unchanged sent and pending records")
     assert vault.path.read_bytes() == credential
     # 原密钥可以继续领取并验证测试签发的授权。软件启动时无已登记身份，不请求生产授权接口。
     issued = LabDevice()
