@@ -89,6 +89,8 @@ def render(output: Path):
     app.setStyle("Fusion")
     app.setPalette(build_palette())
     app.setStyleSheet(QSS)
+    if sys.platform == "win32":
+        render_mvs_setup(app, output)
     render_custom(app, output)
     render_offline(app, output)
     with tempfile.TemporaryDirectory(prefix="capture-ui-") as directory:
@@ -193,6 +195,37 @@ def render(output: Path):
         window.wheat_tab.gallery.viewer.grab().save(
             str(output / f"viewer-scale{scale}.png")
         )
+        window.close()
+        settle(app)
+
+
+def render_mvs_setup(app, output):
+    """缺少开发套件时的状态栏入口和分盘安装对话框，只展示模拟路径。"""
+    from ui.mvs_setup import MvsDialog
+
+    scale = os.environ.get("QT_SCALE_FACTOR", "1")
+    with (tempfile.TemporaryDirectory(prefix="capture-mvs-") as directory,
+          patch("ui.capture_widget.BRISQUEScorer", return_value=_FakeScorer()),
+          patch("ui.main_window.ROOT_USER", Path(directory)),
+          patch("core.windows_mvs.saved_directories", return_value=(None, None)),
+          patch("core.mvs_loader.binding_path", side_effect=ImportError),
+          patch("core.mvs_loader.runtime_path", return_value=Path(r"C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64")),
+          patch.dict(os.environ, RGB_CAPTURE_MVIMPORT="", RGB_CAPTURE_MVS_RUNTIME="")):
+        window = MainWindow(reporter=SyncService(Path(directory) / "queue", start=False, device=LabDevice().client),
+                            windows_mvs_problem="未找到 MVS 开发套件")
+        prepare_window(window)
+        window._cancel_auto_connect()
+        window.resize(1000, 600)
+        window.show()
+        window.set_right_status("MVS 不可用，仍可办理设备授权")
+        settle(app)
+        save_layout(window, output / f"mvs-entry-scale{scale}.png", 1000, 600)
+        dialog = MvsDialog(window)
+        prepare_window(dialog)
+        dialog.show()
+        settle(app)
+        save_layout(dialog, output / f"mvs-setup-scale{scale}.png", dialog.width(), dialog.height())
+        dialog.close()
         window.close()
         settle(app)
 

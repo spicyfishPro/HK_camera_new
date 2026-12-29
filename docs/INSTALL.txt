@@ -10,7 +10,19 @@ RGB Capture 3.1  |  Windows 64 位安装与开拍
    先在 MVS 中确认能看到相机和实时图像，再关闭 MVS，避免相机被占用。
    请选择 Mono8、Bayer 8 位、RGB8、BGR8 或 YUV422 格式，避免使用压缩或高位深格式。
    若本机仅装 Runtime，可能缺少 MvImport。请补装开发套件并重启软件。
-   安装路径非默认时，可在 Windows 用户环境变量中设置绝对路径，再重启软件。
+   MVS 可装在 D 盘或其他本机目录。RGB Capture 会读取 Windows 安装记录，
+   分别查找开发套件和 64 位运行库。通常无需设置环境变量。
+
+   已安装但提示“MVS 不可用”时，点右下角“选择 MVS 目录”。
+   在“开发套件”一行选 MVS 安装目录，例如 D:\相机工具\MVS，
+   也可直接选 Development\Samples\Python\MvImport。
+   若“64 位运行库”已显示正确路径，请保留。否则选择含 MvCameraControl.dll 的
+   Win64_x64 文件夹。运行库可能仍在 C 盘的 Common Files 下。
+   点“保存目录”，关闭并重新打开 RGB Capture。设置只对当前 Windows 账号生效。
+   若换过安装位置，旧目录失效时会自动重新查找，也可在此恢复自动查找。
+
+   先前手动设置的以下环境变量始终优先。若目录已失效，请先更正或删除对应变量，
+   重新打开软件后再选择目录。
    RGB_CAPTURE_MVIMPORT 指向含 MvCameraControl_class.py 的 MvImport 目录，
    例如 C:\Program Files (x86)\MVS\Development\Samples\Python\MvImport
    RGB_CAPTURE_MVS_RUNTIME 指向含 MvCameraControl.dll 的 64 位目录，

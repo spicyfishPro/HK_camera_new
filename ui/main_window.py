@@ -29,7 +29,7 @@ log = logging.getLogger(__name__)
 
 class MainWindow(QMainWindow):
     capture_event = pyqtSignal(object)
-    def __init__(self, *, reporter=None, settings=None):
+    def __init__(self, *, reporter=None, settings=None, windows_mvs_problem=""):
         super().__init__()
         self._preferences = settings
         self.appearance = preferred(settings)
@@ -70,6 +70,7 @@ class MainWindow(QMainWindow):
         if self.tag_source.registration:
             self._apply_tag_source()
 
+        self._windows_mvs_problem = windows_mvs_problem
         self._make_status_bar()
 
         self._startup_started = False
@@ -136,15 +137,18 @@ class MainWindow(QMainWindow):
             self._right_status.setStyleSheet("color: #f29429; font-weight: 500;")
             bar.addPermanentWidget(self._right_status)
             bar.showMessage("准备就绪")
-            return
-        self._left_status = FittingLabel()
-        self._left_status.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        bar.addPermanentWidget(self._left_status, 1)
-        bar.messageChanged.connect(self._left_status.setText)
-        self._right_status = FittingLabel()
-        self._right_status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        bar.addPermanentWidget(self._right_status, 1)
-        bar.setSizeGripEnabled(False)
+        else:
+            self._left_status = FittingLabel()
+            self._left_status.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            bar.addPermanentWidget(self._left_status, 1)
+            bar.messageChanged.connect(self._left_status.setText)
+            self._right_status = FittingLabel()
+            self._right_status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            bar.addPermanentWidget(self._right_status, 1)
+            bar.setSizeGripEnabled(False)
+        if self._windows_mvs_problem:
+            from .mvs_setup import add_mvs_button
+            add_mvs_button(self, self._windows_mvs_problem)
 
     def set_appearance(self, name):
         if name not in NAMES or name == self.appearance:

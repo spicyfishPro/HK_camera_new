@@ -39,12 +39,16 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    win = MainWindow(settings=QSettings("Wheat", "RGB_Capture"))
+    win = MainWindow(settings=QSettings("Wheat", "RGB_Capture"),
+                     windows_mvs_problem=camera_problem if sys.platform == "win32" else "")
     win.show()
     if camera_problem:
         win._cancel_auto_connect()
-        component = "MVS 5.0 Mac 版" if sys.platform == "darwin" else "MVS 开发套件"
-        win.set_right_status(f"相机组件不可用，请安装 {component} 并重启，仍可办理设备授权")
+        if sys.platform == "win32":
+            win.set_right_status("MVS 不可用，仍可办理设备授权")
+        else:
+            component = "MVS 5.0 Mac 版" if sys.platform == "darwin" else "MVS 开发套件"
+            win.set_right_status(f"相机组件不可用，请安装 {component} 并重启，仍可办理设备授权")
         win.statusBar().setToolTip(camera_problem)
     def confirm_start():
         stage = acknowledge_startup(ROOT_USER, sys.argv[1:])
