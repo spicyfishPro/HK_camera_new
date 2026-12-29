@@ -54,6 +54,9 @@ class Outbox:
         with self.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, payload TEXT NOT NULL, actor TEXT NOT NULL, owner INTEGER, state TEXT NOT NULL DEFAULT "pending", error TEXT NOT NULL DEFAULT "")')
             db.execute('CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            # 每秒刷新队列状态时只查未发送记录，已发送的历史仍留在原表中。
+            db.execute("CREATE INDEX IF NOT EXISTS records_unsent ON records(state, actor) "
+                       "WHERE state != 'sent'")
 
     @contextmanager
     def connect(self):
@@ -133,7 +136,11 @@ class Outbox:
     def summary(self):
         with self.lock, self.connect() as db:
             count = db.execute('SELECT count(*) FROM records WHERE state!="sent"').fetchone()[0]
-            rejected = db.execute('SELECT error FROM records WHERE state IN ("rejected","device_rejected","target_rejected") LIMIT 1').fetchone()
+            # 显式匹配部分索引的条件，按入队顺序显示最早的拒绝原因。
+            rejected = db.execute(
+                "SELECT error FROM records WHERE state != 'sent' "
+                "AND state IN ('rejected','device_rejected','target_rejected') ORDER BY rowid LIMIT 1"
+            ).fetchone()
             return count, rejected[0] if rejected else ''
 
     def retry(self):
