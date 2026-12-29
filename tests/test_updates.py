@@ -82,6 +82,8 @@ class Releases(unittest.TestCase):
                                           ("2.9", "3.0", True), ("2.10", "3.0", True),
                                           ("3.0", "2.10", False), ("3.0", "3.0", False),
                                           ("3.0.0", "3.0", False), ("3.0", "3.0.1", True),
+                                          ("3.1", "3.1.1", True), ("3.1.1", "3.1", False),
+                                          ("3.1.1", "3.1.1", False),
                                           ("2.9.0", "2.9", False), ("2.9", "2.9.1", True)):
             with patch.object(updates, "_read", return_value=json.dumps(self.info(latest))):
                 result = updates.check_latest(current)
