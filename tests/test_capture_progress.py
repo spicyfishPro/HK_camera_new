@@ -1,6 +1,8 @@
 import tempfile
 import json
+import sqlite3
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,7 +11,7 @@ from uuid import uuid4
 
 from core.capture_storage import StorageError, resolve_directory, prepare_row_storage
 from capture_fixtures import tag_info
-from core.progress_sync import SyncService
+from core.progress_sync import DEVICE_PREFIX, Outbox, SyncService
 from test_acquisition_metadata import sample_metadata
 
 
@@ -66,6 +68,44 @@ class DirectoryTests(unittest.TestCase):
         with self.assertRaises(StorageError):
             prepare_row_storage(self.root, info=tag_info(entry=3, row='2', number='RIL8'), mode='wheat', extension='png')
         self.assertEqual(first.prefix, 'RIL8_行2')
+
+
+class OutboxTests(unittest.TestCase):
+    def test_existing_queue_keeps_history_and_first_rejection_in_enqueue_order(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / 'progress.sqlite3'
+        # 旧版队列没有部分索引。让拒绝记录的入队顺序与状态的字典序不同。
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('CREATE TABLE records (id TEXT PRIMARY KEY, payload TEXT NOT NULL, '
+                       'actor TEXT NOT NULL, owner INTEGER, state TEXT NOT NULL DEFAULT "pending", '
+                       'error TEXT NOT NULL DEFAULT "")')
+            db.executemany('INSERT INTO records(id,payload,actor,state,error) VALUES (?,"{}",?,?,?)', [
+                ('history', 'key:old', 'sent', ''),
+                ('target', DEVICE_PREFIX + 'local', 'target_rejected', '目标冲突'),
+                ('legacy', 'key:old', 'rejected', '旧版记录'),
+                ('other', DEVICE_PREFIX + 'other', 'device_rejected', '异机记录'),
+                ('photo', DEVICE_PREFIX + 'local', 'device_pending', ''),
+            ])
+
+        box = Outbox(path)
+        self.assertEqual(box.summary(), (4, '目标冲突'))
+        self.assertTrue(box.legacy_waiting())
+        self.assertTrue(box.other_device_waiting('local'))
+        box.update('target', 'sent')
+        self.assertEqual(box.summary(), (3, '旧版记录'))
+        box.update('legacy', 'sent')
+        self.assertEqual(box.summary(), (2, '异机记录'))
+        box.update('other', 'sent')
+
+        reopened = Outbox(path)
+        self.assertEqual(reopened.summary(), (1, ''))
+        self.assertFalse(reopened.legacy_waiting())
+        self.assertFalse(reopened.other_device_waiting('local'))
+        with reopened.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM records').fetchone()[0], 5)
+            self.assertIn(('records_unsent', 1), db.execute(
+                "SELECT name, partial FROM pragma_index_list('records')").fetchall())
 
 
 class SyncTests(unittest.TestCase):
