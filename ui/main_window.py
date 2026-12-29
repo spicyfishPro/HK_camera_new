@@ -343,6 +343,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):  # noqa: N802
         self._cancel_auto_connect()
+        # 保存线程先尝试将主图记录写入本地队列，再移除任务。先读任务数，避免漏掉最后一次入队失败。
+        pending = self.pipeline.pending_count
         if self.reporter.failed_local:
             event.ignore()
             self._close_timer.stop()
@@ -353,7 +355,7 @@ class MainWindow(QMainWindow):
                 # 磁盘仍不可写时保留窗口和内存记录，不能让 Qt 回调异常退出。
                 pass
             return
-        if self.pipeline.pending_count or self.handoff.active:
+        if pending or self.handoff.active:
             event.ignore()
             self.pipeline.begin_drain()
             for tab in (self.wheat_tab, self.grain_tab):

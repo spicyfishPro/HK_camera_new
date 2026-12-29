@@ -2,12 +2,13 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch, Mock
 from qr_frames import card, feed
 from test_capture_ui import pump
 
-from core.progress_sync import SyncService
+from core.progress_sync import Outbox, SyncService
 from capture_fixtures import tag_payload, tag_info
 from test_qr_ui import QT_AVAILABLE, QApplication, CaptureWidget, _FakeReply, _FakeScorer
 
@@ -174,6 +175,41 @@ class ProgressUiTests(unittest.TestCase):
         self.assertEqual(self.widget._report_context, original_context)
         self.reset()
         self.assertEqual(self.widget.le_bearer_key.text(), 'secret-b')
+
+    def test_last_photo_queue_failure_during_close_survives_offline_retry(self):
+        from test_capture_pipeline import job
+        from ui.main_window import MainWindow
+
+        with patch('ui.capture_widget.BRISQUEScorer', return_value=_FakeScorer()):
+            window = MainWindow(reporter=self.service)
+        self.service.set_offline(True)
+        context = dict(self.service.offline_snapshot(1), year=2026, location='测试地点')
+        capture = replace(job(self.root, 1), reporting=context)
+
+        def finish_last_save(pipeline):
+            # 关窗读取任务数时，模拟最后一张主图已保存、统计入队失败，保存任务随之结束。
+            pipeline.primary_saved(capture)
+            return 0
+
+        try:
+            window.show()
+            with (patch.object(self.service.outbox, 'enqueue', side_effect=sqlite3.OperationalError('disk full')),
+                  patch.object(type(window.pipeline), 'pending_count', property(finish_last_save))):
+                self.assertFalse(window.close())
+            self.assertTrue(window.isVisible())
+            self.assertIn(capture.id, self.service.failed_local)
+            self.assertFalse(self.service.outbox.pending())
+
+            # 离线恢复写盘后即可关闭，重开队列仍保留这张照片的唯一待传记录。
+            self.assertTrue(self.service.sync_once())
+            self.assertFalse(self.service.failed_local)
+            self.assertTrue(window.close())
+            rows = Outbox(self.service.outbox.path).pending()
+            self.assertEqual([row[0] for row in rows], [capture.id])
+        finally:
+            self.service.failed_local.clear()
+            window.close()
+            window.deleteLater()
 
     def test_disk_failure_blocks_start_and_close_without_losing_unsaved_queue(self):
         from ui.main_window import MainWindow
