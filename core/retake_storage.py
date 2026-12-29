@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -47,6 +47,14 @@ class Original:
             raise ValueError("原图副本路径不一致，已取消重拍")
 
 
+class RetakeRolledBack(OSError):
+    """主图提交失败，已从复制的备份恢复副本。重试须核对恢复后的文件版本。"""
+
+    def __init__(self, error: OSError, original: Original):
+        super().__init__(str(error))
+        self.original = original
+
+
 def replace_selected(original, images, saver):
     """失败时恢复先前的照片。单张使用原子替换，双图在普通 I/O 异常时回滚。
 
@@ -59,6 +67,7 @@ def replace_selected(original, images, saver):
     token = uuid4().hex
     staged, results = {}, []
     backup = None
+    copied_version = None
     try:
         for index, (path, image, metadata) in enumerate(images):
             temp = path.with_name(f".{token}.{index}.new{path.suffix}")
@@ -75,16 +84,23 @@ def replace_selected(original, images, saver):
                     os.link(raw, backup)
                 except OSError:
                     shutil.copy2(raw, backup)
+                    # 复制会产生新的文件标识。只信任这份备份，不在重试时重新认领磁盘文件。
+                    copied_version = _version(backup)
+                    if copied_version is None:
+                        raise OSError("未校正副本的备份不存在，已取消重拍")
+                    original.check(main, raw)
                 os.replace(staged[raw], raw)
             else:
                 commit_new_file(staged[raw], raw)
         try:
             os.replace(staged[main], main)
-        except BaseException:
+        except BaseException as exc:
             if raw:
                 if backup is not None:
                     restore, backup = backup, None  # 恢复失败也绝不能删除最后的备份
                     os.replace(restore, raw)
+                    if copied_version is not None and isinstance(exc, OSError):
+                        raise RetakeRolledBack(exc, replace(original, raw=copied_version)) from exc
                 else:
                     raw.unlink(missing_ok=True)
             raise

@@ -11,7 +11,7 @@ from unittest.mock import patch
 import numpy as np
 
 from core.acquisition_metadata import save_bgr_atomic
-from core.retake_storage import Original, replace_selected
+from core.retake_storage import Original, RetakeRolledBack, replace_selected
 from test_acquisition_metadata import sample_metadata
 
 
@@ -58,6 +58,28 @@ class RetakeFiles(unittest.TestCase):
         with patch("core.retake_storage.os.replace", side_effect=block_primary), self.assertRaises(OSError):
             replace_selected(self.original, self.images, save_bgr_atomic)
         self.check_preserved()
+
+    def test_copy_rollback_does_not_authorize_external_changes(self):
+        rename = os.replace
+
+        def block_primary(src, dest):
+            if dest == self.main:
+                raise PermissionError("main busy")
+            return rename(src, dest)
+
+        with (patch("os.link", side_effect=OSError("hard links unavailable")),
+              patch("os.replace", side_effect=block_primary),
+              self.assertRaises(RetakeRolledBack) as failure):
+            replace_selected(self.original, self.images, save_bgr_atomic)
+        self.check_preserved()
+        restored = failure.exception.original
+        self.assertEqual(restored.primary, self.original.primary)
+        restored.check(self.main, self.raw)
+        self.raw.write_bytes(b"external modification")
+        with self.assertRaisesRegex(ValueError, "原图已变化"):
+            replace_selected(restored, self.images, save_bgr_atomic)
+        self.assertEqual(self.raw.read_bytes(), b"external modification")
+        self.assertEqual(self.main.read_bytes(), b"original")
 
     def test_no_metadata_or_omitted_raw_never_replaces(self):
         with self.assertRaisesRegex(ValueError, "副本"):

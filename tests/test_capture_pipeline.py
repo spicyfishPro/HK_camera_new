@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import threading
 import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -13,6 +15,7 @@ import numpy as np
 from core.acquisition_metadata import FrameSnapshot, SaveResult, save_bgr_atomic
 from core.capture_pipeline import CaptureJob, CapturePipeline
 from core.correction import FlatFieldCorrection
+from core.retake_storage import Original
 from core.spike_workflow import SpikeWorkflow, StepStatus
 from test_acquisition_metadata import sample_frame, sample_metadata
 
@@ -190,6 +193,43 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda: p.pending_count == 0))
         self.assertEqual(calls.count(j.path.name), 1)
         self.assertEqual(calls.count(j.raw_path.name), 2)
+
+    def test_retake_retry_after_copy_backup_restores_raw(self):
+        reported = []
+        p = self.pipeline(primary_saved=lambda capture: reported.append(capture.id))
+        j = job(self.folder, 1, raw=True, overwrite=True)
+        j.path.write_bytes(b"old main")
+        j.raw_path.write_bytes(b"old raw")
+        j = replace(j, original=Original.inspect(j.path), require_quality=True)
+        link, rename = os.link, os.replace
+
+        def copy_backup(src, dst):
+            if src == j.raw_path:
+                raise OSError("hard links unavailable")
+            return link(src, dst)
+
+        def block_main(src, dst):
+            if dst == j.path:
+                raise PermissionError("main busy")
+            return rename(src, dst)
+
+        with patch("os.link", side_effect=copy_backup), patch("os.replace", side_effect=block_main):
+            self.assertTrue(p.submit(j))
+            self.assertTrue(wait_for(lambda: p.has_failures))
+        self.assertIn("main busy", self.events[-1].message)
+        self.assertEqual(j.path.read_bytes(), b"old main")
+        self.assertEqual(j.raw_path.read_bytes(), b"old raw")
+        self.assertEqual(reported, [])
+
+        self.assertTrue(p.retry(j.id))
+        self.assertTrue(wait_for(lambda: p.has_failures or not p.pending_count))
+        self.assertEqual(self.events[-1].state, "saved", self.events[-1].message)
+        self.assertTrue(p.can_accept())
+        self.assertEqual(reported, [j.id])
+        self.assertEqual(set(self.folder.iterdir()), {j.path, j.raw_path})
+        for path in (j.path, j.raw_path):
+            image = cv2.imdecode(np.fromfile(str(path), np.uint8), cv2.IMREAD_COLOR)
+            np.testing.assert_array_equal(image, cv2.flip(j.get_frame().bgr, -1))
 
     def test_same_path_retake_order_and_pixel_identity(self):
         gate = threading.Event()
